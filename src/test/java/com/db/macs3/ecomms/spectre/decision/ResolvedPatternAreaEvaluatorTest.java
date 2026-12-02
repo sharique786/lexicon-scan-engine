@@ -5,8 +5,15 @@ import com.db.macs3.ecomms.spectre.model.termmeta.ResolvedPatternTree;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -591,6 +598,132 @@ class ResolvedPatternAreaEvaluatorTest {
                     new ResolvedPatternAreaEvaluator.AreaText(null))).isEmpty();
             assertThat(ResolvedPatternAreaEvaluator.findMatchingSpans(term,
                     new ResolvedPatternAreaEvaluator.AreaText("   "))).isEmpty();
+        }
+    }
+
+    /**
+     * v3.37: candidates are windowed by word index instead of every canExtend check being tried. Before, a chain
+     * whose leaves were frequent but never close cost occurrences x occurrences rejected checks that no work bound
+     * counted (20k occurrences each: ~1.8s; ~1M in a multi-MB attachment: about an hour, for ONE term on ONE area).
+     */
+    @Nested
+    @DisplayName("Candidate windowing (no quadratic blowup, identical results)")
+    class CandidateWindowing {
+
+        @Test
+        @Timeout(value = 20, unit = TimeUnit.SECONDS)
+        @DisplayName("frequent leaves that are never within distance evaluate in near-linear time")
+        void frequentButDistantLeaves_doNotBlowUp() {
+            int n = 200_000; // ~4MB of text; took minutes per term before windowing
+            StringBuilder text = new StringBuilder(n * 21);
+            for (int i = 0; i < n; i++) {
+                text.append("account x ");
+            }
+            for (int i = 0; i < n; i++) {
+                text.append("offshore y ");
+            }
+            assertThat(evaluate(twoLeafChain("offshore", ResolvedPatternTree.OPERATOR_NEAR, 0, "account"),
+                    text.toString())).isEmpty();
+            assertThat(evaluate(threeLeafChain("account", ResolvedPatternTree.OPERATOR_NEAR, 1, "x",
+                    ResolvedPatternTree.OPERATOR_FOLLOWEDBY, 0, "offshore"), text.toString())).isEmpty();
+        }
+
+        @Test
+        @DisplayName("results equal a brute-force evaluation over random texts (NEAR/FOLLOWEDBY, multi-word leaves)")
+        void matchesBruteForceReference() {
+            String[] vocabulary = {"a", "b", "c", "d", "e"};
+            String[] leaves = {"a", "b", "c", "a b", "c d", "e"};
+            String[] operators = {ResolvedPatternTree.OPERATOR_NEAR, ResolvedPatternTree.OPERATOR_FOLLOWEDBY};
+            Random random = new Random(42);
+            for (int round = 0; round < 3000; round++) {
+                StringBuilder text = new StringBuilder();
+                int words = 1 + random.nextInt(40);
+                for (int w = 0; w < words; w++) {
+                    text.append(vocabulary[random.nextInt(vocabulary.length)]).append(' ');
+                }
+                int leafCount = 2 + random.nextInt(2);
+                List<String> chainLeaves = new ArrayList<>();
+                List<String> chainOperators = new ArrayList<>();
+                List<Integer> chainDistances = new ArrayList<>();
+                for (int l = 0; l < leafCount; l++) {
+                    chainLeaves.add(leaves[random.nextInt(leaves.length)]);
+                    if (l > 0) {
+                        chainOperators.add(operators[random.nextInt(operators.length)]);
+                        chainDistances.add(random.nextInt(4));
+                    }
+                }
+                List<ResolvedPatternTree> nodes = new ArrayList<>();
+                chainLeaves.forEach(leafText -> nodes.add(leafNode(leafText)));
+                ResolvedPatternTree.Chain chain = new ResolvedPatternTree.Chain(nodes, chainOperators, chainDistances);
+
+                assertThat(evaluate(chain, text.toString()))
+                        .as("chain %s %s %s over '%s'", chainLeaves, chainOperators, chainDistances, text)
+                        .isEqualTo(bruteForce(chainLeaves, chainOperators, chainDistances, text.toString()));
+            }
+        }
+
+        /** The pre-v3.37 algorithm: every candidate of every element tried in list order, same gap rule. */
+        private List<MatchSpan> bruteForce(List<String> leafTexts, List<String> ops, List<Integer> distances,
+                                           String text) {
+            int[] wordStarts = ResolvedPatternAreaEvaluator.wordStarts(text);
+            List<List<int[]>> occurrences = new ArrayList<>(); // {startChar, endChar, startWord, endWord}
+            for (String leafText : leafTexts) {
+                List<int[]> found = new ArrayList<>();
+                Matcher matcher = leaf(leafText).matcher(text);
+                while (matcher.find()) {
+                    found.add(new int[]{matcher.start(), matcher.end(),
+                            wordAt(wordStarts, matcher.start() + 1), wordAt(wordStarts, matcher.end())});
+                }
+                if (found.isEmpty()) {
+                    return List.of();
+                }
+                occurrences.add(found);
+            }
+            Set<MatchSpan> collected = new LinkedHashSet<>();
+            enumerate(occurrences, ops, distances, 0, new int[occurrences.size()][], text, collected);
+            return new ArrayList<>(collected);
+        }
+
+        private void enumerate(List<List<int[]>> occurrences, List<String> ops, List<Integer> distances, int index,
+                               int[][] chosen, String text, Set<MatchSpan> collected) {
+            if (collected.size() >= 50) {
+                return;
+            }
+            if (index == occurrences.size()) {
+                int start = Integer.MAX_VALUE;
+                int end = Integer.MIN_VALUE;
+                for (int[] occurrence : chosen) {
+                    start = Math.min(start, occurrence[0]);
+                    end = Math.max(end, occurrence[1]);
+                }
+                collected.add(new MatchSpan(start, end, text.substring(start, end)));
+                return;
+            }
+            for (int[] candidate : occurrences.get(index)) {
+                if (index > 0 && !extends_(ops.get(index - 1), distances.get(index - 1), chosen[index - 1], candidate)) {
+                    continue;
+                }
+                chosen[index] = candidate;
+                enumerate(occurrences, ops, distances, index + 1, chosen, text, collected);
+            }
+        }
+
+        private boolean extends_(String op, int maxGap, int[] previous, int[] candidate) {
+            boolean previousFirst = previous[3] < candidate[2];
+            boolean candidateFirst = candidate[3] < previous[2];
+            if (!previousFirst && !candidateFirst) {
+                return false;
+            }
+            int gap = previousFirst ? candidate[2] - previous[3] - 1 : previous[2] - candidate[3] - 1;
+            return (ResolvedPatternTree.OPERATOR_NEAR.equals(op) || previousFirst) && gap >= 0 && gap <= maxGap;
+        }
+
+        private int wordAt(int[] wordStarts, int charOffset) {
+            int result = -1;
+            for (int i = 0; i < wordStarts.length && wordStarts[i] < charOffset; i++) {
+                result = i;
+            }
+            return result;
         }
     }
 }

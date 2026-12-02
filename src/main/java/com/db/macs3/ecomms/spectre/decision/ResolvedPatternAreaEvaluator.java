@@ -80,6 +80,15 @@ final class ResolvedPatternAreaEvaluator {
      */
     private static final int MAX_BACKTRACK_VISITS = 200_000;
 
+    /**
+     * Backstop on candidate checks ({@link #canExtend} calls) per chain evaluation. {@link #MAX_BACKTRACK_VISITS}
+     * only counts ACCEPTED extensions, so before candidates were windowed (see {@link #backtrack}) a chain whose
+     * leaves were frequent but never close cost (occurrences x occurrences) rejected checks that no bound saw - a
+     * single 2-leaf term over a few-MB attachment ran for minutes to hours on one task thread. Windowing makes the
+     * real count ~(occurrences x window); this only stops a still-pathological case (e.g. a huge {@code NEAR{n}}).
+     */
+    static final long MAX_CANDIDATE_CHECKS = 20_000_000L;
+
     private ResolvedPatternAreaEvaluator() {
     }
 
@@ -169,22 +178,23 @@ final class ResolvedPatternAreaEvaluator {
     private static List<MatchSpan> matchesChain(ResolvedPatternTree.Chain chain, AreaText area) {
         String areaOriginalText = area.text();
         List<ResolvedPatternTree> elements = chain.getLeaves();
-        List<List<LeafOccurrence>> occurrencesPerElement = new ArrayList<>(elements.size());
+        List<Occurrences> occurrencesPerElement = new ArrayList<>(elements.size());
         for (ResolvedPatternTree element : elements) {
             List<LeafOccurrence> occurrences = occurrencesFor(element, area);
             if (occurrences.isEmpty()) {
                 return List.of(); // this element never occurs at all — the whole chain cannot match here
             }
-            occurrencesPerElement.add(occurrences);
+            occurrencesPerElement.add(new Occurrences(occurrences));
         }
 
         Set<MatchSpan> collected = new LinkedHashSet<>();
-        int[] visits = {0};
+        Work work = new Work();
         backtrack(occurrencesPerElement, chain.getOperators(), chain.getDistances(), 0, null,
-                new LeafOccurrence[occurrencesPerElement.size()], areaOriginalText, collected, visits);
-        if (visits[0] > MAX_BACKTRACK_VISITS) {
-            log.debug("resolved-pattern chain evaluation truncated after {} backtracking visits — "
-                    + "reporting {} occurrence(s) found so far", visits[0], collected.size());
+                new LeafOccurrence[occurrencesPerElement.size()], areaOriginalText, collected, work);
+        if (work.truncated()) {
+            log.warn("resolved-pattern chain evaluation truncated ({} backtracking visits, {} candidate checks, "
+                    + "{} chars of text) - reporting {} occurrence(s) found so far",
+                    work.visits, work.checks, areaOriginalText.length(), collected.size());
         }
         return new ArrayList<>(collected);
     }
@@ -215,22 +225,116 @@ final class ResolvedPatternAreaEvaluator {
         return occurrences;
     }
 
-    private static void backtrack(List<List<LeafOccurrence>> occurrencesPerLeaf, List<String> operators,
+    /** Work counters of one chain evaluation (see {@link #MAX_BACKTRACK_VISITS}, {@link #MAX_CANDIDATE_CHECKS}). */
+    private static final class Work {
+        int visits;
+        long checks;
+
+        boolean truncated() {
+            return visits > MAX_BACKTRACK_VISITS || checks > MAX_CANDIDATE_CHECKS;
+        }
+    }
+
+    /**
+     * One chain element's occurrences, plus what {@link #backtrack} needs to visit only the candidates that can pass
+     * {@link #canExtend}: whether they are in ascending {@code startWordIndex} order (always true for a leaf -
+     * {@code Matcher.find()} order - and checked, not assumed, for a nested group's spans) and the widest
+     * occurrence in words.
+     */
+    private static final class Occurrences {
+        final List<LeafOccurrence> list;
+        final boolean sortedByStartWord;
+        final int maxSpanWords;
+
+        Occurrences(List<LeafOccurrence> list) {
+            this.list = list;
+            boolean sorted = true;
+            int maxSpan = 0;
+            for (int i = 0; i < list.size(); i++) {
+                LeafOccurrence occurrence = list.get(i);
+                maxSpan = Math.max(maxSpan, occurrence.endWordIndex() - occurrence.startWordIndex());
+                if (i > 0 && occurrence.startWordIndex() < list.get(i - 1).startWordIndex()) {
+                    sorted = false;
+                }
+            }
+            this.sortedByStartWord = sorted;
+            this.maxSpanWords = maxSpan;
+        }
+
+        /** Index of the first occurrence whose startWordIndex is {@code >= wordIndex} (list must be sorted). */
+        int firstStartingAtOrAfter(int wordIndex) {
+            int low = 0;
+            int high = list.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (list.get(mid).startWordIndex() < wordIndex) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return low;
+        }
+    }
+
+    /**
+     * Enumerates satisfying combinations. For every element after the first, only candidates whose START word lies
+     * in the one window where {@link #canExtend} can be true are visited. That is a superset filter: canExtend
+     * still decides, and candidates are still tried in list order, so the result is identical to trying every
+     * candidate. The window follows from canExtend's gap formula ({@code p} = previous occurrence):
+     * <ul>
+     *   <li>candidate after {@code p}: {@code start in [p.end + 1, p.end + 1 + maxGap]};</li>
+     *   <li>candidate before {@code p} (NEAR only): {@code end in [p.start - 1 - maxGap, p.start - 1]}, so
+     *       {@code start >= p.start - 1 - maxGap - maxSpanWords}.</li>
+     * </ul>
+     * A list not sorted by start word (possible only for a nested group's spans, at most
+     * {@link #MAX_HITS_PER_AREA} of them) is scanned in full, as before.
+     */
+    private static void backtrack(List<Occurrences> occurrencesPerLeaf, List<String> operators,
                                   List<Integer> distances, int leafIndex, LeafOccurrence previous,
                                   LeafOccurrence[] chosen, String areaOriginalText,
-                                  Set<MatchSpan> collected, int[] visits) {
-        if (collected.size() >= MAX_HITS_PER_AREA || visits[0]++ > MAX_BACKTRACK_VISITS) {
+                                  Set<MatchSpan> collected, Work work) {
+        if (collected.size() >= MAX_HITS_PER_AREA || work.visits++ > MAX_BACKTRACK_VISITS
+                || work.checks > MAX_CANDIDATE_CHECKS) {
             return;
         }
         if (leafIndex == occurrencesPerLeaf.size()) {
             recordMatch(chosen, areaOriginalText, collected);
             return;
         }
-        for (LeafOccurrence candidate : occurrencesPerLeaf.get(leafIndex)) {
+        Occurrences candidates = occurrencesPerLeaf.get(leafIndex);
+        List<LeafOccurrence> list = candidates.list;
+        if (leafIndex == 0) {
+            for (LeafOccurrence candidate : list) {
+                chosen[0] = candidate;
+                backtrack(occurrencesPerLeaf, operators, distances, 1, candidate, chosen, areaOriginalText,
+                        collected, work);
+            }
+            return;
+        }
+        String operator = operators.get(leafIndex - 1);
+        int maxGap = distances.get(leafIndex - 1);
+        int from = 0;
+        long lastStartWord = Long.MAX_VALUE;
+        if (candidates.sortedByStartWord) {
+            long lowestStart = ResolvedPatternTree.OPERATOR_NEAR.equals(operator)
+                    ? (long) previous.startWordIndex() - 1 - maxGap - candidates.maxSpanWords
+                    : (long) previous.endWordIndex() + 1;
+            from = candidates.firstStartingAtOrAfter((int) Math.max(0, Math.min(Integer.MAX_VALUE, lowestStart)));
+            lastStartWord = (long) previous.endWordIndex() + 1 + maxGap;
+        }
+        for (int i = from; i < list.size(); i++) {
+            LeafOccurrence candidate = list.get(i);
+            if (candidate.startWordIndex() > lastStartWord) {
+                break; // sorted: every later candidate starts even further away
+            }
+            if (++work.checks > MAX_CANDIDATE_CHECKS) {
+                return;
+            }
             chosen[leafIndex] = candidate;
-            if (leafIndex == 0 || canExtend(operators.get(leafIndex - 1), distances.get(leafIndex - 1), previous, candidate)) {
+            if (canExtend(operator, maxGap, previous, candidate)) {
                 backtrack(occurrencesPerLeaf, operators, distances, leafIndex + 1, candidate, chosen,
-                        areaOriginalText, collected, visits);
+                        areaOriginalText, collected, work);
             }
         }
     }

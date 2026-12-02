@@ -220,6 +220,18 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
         }
     }
 
+    /** A message slower than this is logged by id, so a straggler task (one pathological message) is identifiable. */
+    static final long SLOW_MESSAGE_MILLIS = 60_000;
+
+    private static void logIfSlow(int partitionId, Row row, MessageProcessingResult result, long startNanos) {
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000;
+        if (elapsedMillis >= SLOW_MESSAGE_MILLIS) {
+            int features = row.getList(row.fieldIndex(JoinedRowColumns.FEATURES)).size();
+            log.warn("Partition {}: slow message message_id={} took {}ms ({} view row(s), {})", partitionId,
+                    result.getMessageId(), elapsedMillis, features, result.isError() ? "FAILED" : "ok");
+        }
+    }
+
     private static void closeQuietly(AutoCloseable closeable) {
         if (closeable != null) {
             try {
@@ -276,7 +288,9 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
             }
             try {
                 Row row = lookahead.hasNext() ? lookahead.next() : rest.next();
+                long messageStartNanos = System.nanoTime();
                 MessageProcessingResult result = processOneRow(row, orchestrator);
+                logIfSlow(partitionId, row, result, messageStartNanos);
                 processed++;
                 if (result.isError()) {
                     failed++;
