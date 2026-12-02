@@ -61,6 +61,7 @@ public final class CollapsingScannerPool {
      * {@link #MAX_SCANNERS} exist; otherwise waits for one to be returned. Must be given back with {@link #release}.
      */
     public synchronized CollapsingScanner borrow(int maxTailChars) {
+        boolean warned = false;
         while (true) {
             Deque<CollapsingScanner> idle = idleByTailCap.get(maxTailChars);
             if (idle != null && !idle.isEmpty()) {
@@ -71,6 +72,13 @@ public final class CollapsingScannerPool {
                 created++;
                 log.info("Created pooled Hyperscan scanner {}/{} (maxTailChars={})", created, maxScanners, maxTailChars);
                 return scanner;
+            }
+            if (!warned) {
+                // Only when an executor runs more concurrent scanning tasks than MAX_SCANNERS (spark.executor.cores
+                // > 8): the extra tasks then wait for a whole other partition to finish, silently capping throughput.
+                log.warn("All {} pooled Hyperscan scanners are in use — this task waits for one to be returned; "
+                        + "keep spark.executor.cores <= {}", maxScanners, maxScanners);
+                warned = true;
             }
             try {
                 wait();

@@ -187,7 +187,40 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
         releaseNativeTexts();
         List<MessageAreaText> areaTexts = precomputeAreaTexts(message);
         currentMessageAreaTexts = areaTexts;
-        return row -> scanRow(row, areaTexts);
+        String messageId = message.getMessageId();
+        return row -> {
+            long startNanos = System.nanoTime();
+            List<TermMatchResult> results = scanRow(row, areaTexts);
+            logIfSlow(messageId, row, areaTexts, startNanos);
+            return results;
+        };
+    }
+
+    /**
+     * One feature (bundle load if not cached + Hyperscan scan of every area + Java term evaluation) slower than
+     * this is logged with message_id and feature, so a slow message/feature pair is identifiable without a thread dump.
+     */
+    static final long SLOW_FEATURE_SCAN_MILLIS = 1_000;
+
+    private static void logIfSlow(String messageId, FeatureDecisionRow row, List<MessageAreaText> areaTexts,
+                                  long startNanos) {
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000;
+        if (elapsedMillis < SLOW_FEATURE_SCAN_MILLIS) {
+            return;
+        }
+        long textChars = 0;
+        for (MessageAreaText areaText : areaTexts) {
+            String original = areaText.originalText();
+            textChars += original == null ? 0 : original.length();
+        }
+        String feature;
+        try {
+            feature = FeatureDefinition.parseCached(row.getFeatureDefinitionJson()).getBody().getLexiconName();
+        } catch (RuntimeException e) {
+            feature = "?";
+        }
+        log.warn("Slow feature scan: message_id={} feature='{}' took {}ms ({} area(s), {} chars of text)",
+                messageId, feature, elapsedMillis, areaTexts.size(), textChars);
     }
 
     /** Area texts of the message most recently passed to {@link #scannerFor}; their native copies are freed next. */
@@ -224,12 +257,29 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
         String originalText() { return originalText; }
         HtmlStrippingService.StripResult stripResult() { return stripResult; }
 
-        /** The original text with its word index, shared by every proximity term of every feature this message. */
+        /**
+         * The STRIPPED text (exactly what Hyperscan scanned) with its word index, shared by every proximity term of
+         * every feature this message. Never the original: for EMAIL/CHAT/VOICE that is raw HTML, where leaves
+         * matched tag/attribute text (e.g. {@code msg} in {@code class='msg_type'}), markup counted as words, and
+         * CHAT/VOICE non-{@code message_text} columns were evaluated (v3.39). Spans found here are in stripped
+         * coordinates — map them with {@link #toOriginalSpan}.
+         */
         ResolvedPatternAreaEvaluator.AreaText evaluatorText() {
             if (evaluatorText == null) {
-                evaluatorText = new ResolvedPatternAreaEvaluator.AreaText(originalText);
+                evaluatorText = new ResolvedPatternAreaEvaluator.AreaText(stripResult.strippedText());
             }
             return evaluatorText;
+        }
+
+        /**
+         * A span found in the stripped text, re-positioned onto the original text — the same convention as a
+         * Hyperscan match ({@code HyperscanScanService}): start/end are original-text offsets, the matched text is
+         * the clean (stripped) text.
+         */
+        MatchSpan toOriginalSpan(MatchSpan strippedSpan) {
+            HtmlStrippingService.OffsetMap offsetMap = stripResult.offsetMap();
+            return new MatchSpan(offsetMap.toOriginal(strippedSpan.getStartCharIndex()),
+                    offsetMap.toOriginal(strippedSpan.getEndCharIndex()), strippedSpan.getMatchedText());
         }
 
         /**
@@ -618,7 +668,8 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
             List<MatchSpan> spans = ResolvedPatternAreaEvaluator.findMatchingSpans(
                     entry.getResolvedPatternTree(), areaScan.source().evaluatorText());
             for (MatchSpan span : spans) {
-                combined.add(new AreaMatch(areaScan.area(), areaScan.attachmentId(), span));
+                combined.add(new AreaMatch(areaScan.area(), areaScan.attachmentId(),
+                        areaScan.source().toOriginalSpan(span)));
             }
         }
         return combined;
@@ -629,7 +680,8 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
      */
     private static boolean canSatisfyCondition(TermEntry entry, AreaScanContext areaScan,
                                                Set<Integer> areaExpressionIds) {
-        if (areaScan.originalText() == null || areaScan.originalText().isBlank()) {
+        String stripped = areaScan.source().stripResult().strippedText();
+        if (stripped == null || stripped.isBlank()) {
             return false;
         }
         if (!entry.hasCoarseExpressionId()) {

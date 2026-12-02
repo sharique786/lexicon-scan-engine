@@ -1697,4 +1697,91 @@ class FeatureScanOrchestratorTest {
             assertThat(results).isEmpty();
         }
     }
+
+    // ── v3.39: proximity (resolvedPatterns) terms are evaluated on the STRIPPED text ───────────────
+
+    private static final String PT_LEAF_1 = "(?:ela|ele|eu|eles|você|voce|responder|atenção|atencao|conversar|"
+            + "verificar|voltar|você viu|voce viu|discutir|não|nao|grupo|bate papo em grupo|informar|olhar|MENSAGEM|"
+            + "msg|fora|pedir|pedidos|receber|referir|responder|resposta|reverter|sala|ver|enviar|falar|texto|txt|"
+            + "negocia\\\\S*|atualiza\\\\S*|atraves da)";
+    private static final String PT_LEAF_2 =
+            "(?:WHATSAPP|whtsp|wasap|watsap|whatsap|wasap|watsap|whatsap|whatsa\\\\S*|WA|zap|zapzap)";
+
+    /** The reported term: decomposed QUIET leaves 7/8 behind a native COMBINATION pre-filter (id 1). */
+    private static String reportedFollowedByTermJson(String feature) {
+        return """
+            {"termId": "%s::1", "compilationStatus": "PASS", "regexPattern": ["%s", "%s"],
+             "requiresExclusionCheck": false, "resolvedPatterns": "(%s FOLLOWEDBY{3} (%s))",
+             "hyperscanExpressionId": 1, "patternMapping": "(7&8)"}
+            """.formatted(feature, PT_LEAF_1, PT_LEAF_2, PT_LEAF_1, PT_LEAF_2);
+    }
+
+    private static List<TermMatchResult> scanBody(String feature, String channel, String msgText) {
+        EnumSet<ExpressionFlag> leafFlags = EnumSet.of(ExpressionFlag.QUIET, ExpressionFlag.CASELESS, ExpressionFlag.UTF8);
+        byte[] dbBytes = compileAndSerialize(
+                new Expression("(7&8)", EnumSet.of(ExpressionFlag.COMBINATION), 1),
+                new Expression(PT_LEAF_1.replace("\\\\", "\\"), leafFlags, 7),
+                new Expression(PT_LEAF_2.replace("\\\\", "\\"), leafFlags, 8));
+        HyperscanBundleLoader loader = bundleLoader(feature, "gs://bucket/" + feature + ".zip", dbBytes,
+                wrapResults(reportedFollowedByTermJson(feature)));
+        try (FeatureScanOrchestrator orchestrator = new FeatureScanOrchestrator(loader, null)) {
+            ScanMessage message = new ScanMessage("msg-101",
+                    new MessageSource(channel, "src", "sys", "conv-1"),
+                    new MessageContent(null, msgText, null),
+                    List.of(), new MessageProcessing(LocalDate.of(2026, 8, 16), "10"), "ds1", true);
+            return orchestrator.scannerFor(message).scan(row("1", feature, defJson(feature, "Message Body")));
+        }
+    }
+
+    private static final String REPORTED_CHAT_MSG_TEXT = "<html><head></head><body><table border='1' cellpadding='5' "
+            + "cellspacing='0'><thead><tr><th>room_name</th><th>event_trigg_from</th><th>company_name</th>"
+            + "<th>evt_id</th><th>msg_type</th><th>event_time</th><th>email</th><th>message_text</th>"
+            + "<th>event_type</th><th>srcSysAttId</th><th>att_filename</th><th>att_file_size</th>"
+            + "<th>broadcast_id</th></tr></thead><tbody><tr><td class='room_name'></td>"
+            + "<td class='event_trigg_from'></td><td class='company_name'>DEUTSCHE BANK SECURITIES INC</td>"
+            + "<td class='evt_id'>7bd383c9-dc9a-300c-ab95-b029a192540c</td><td class='msg_type'></td>"
+            + "<td class='event_time'>2026-07-07T11:27:46Z</td><td class='email'>justin.weinberg@db.com</td>"
+            + "<td class='message_text'>Yday wa. This has been prepared solely for informational purposes. "
+            + "It is not an offer, recommendation or solicitation to buy or sell, nor is it an official "
+            + "confirmation of terms. </td><td class='event_type'>Message</td><td class='srcSysAttId'></td>"
+            + "<td class='att_filename'></td><td class='att_file_size'></td><td class='broadcast_id'></td>"
+            + "</tr></tbody></table></body></html>";
+
+    @Test
+    @DisplayName("CHAT: a proximity term never matches HTML markup or non-message_text columns (reported case)")
+    void chatChannel_proximityTerm_ignoresMarkupAndOtherColumns() {
+        // Before v3.39 the Java proximity check ran on the raw HTML: 'msg' inside class='msg_type', 3 tag-soup
+        // tokens, then 'wa' in 'Yday wa' -> a FOLLOWEDBY{3} "hit" whose text was raw HTML. The scanned text is only
+        // the message_text cell, where nothing from the first group precedes 'wa'.
+        // "ver" is appended AFTER "wa" so both leaf groups are present in the scanned text (the native COMBINATION
+        // pre-filter fires, as it must have in production) while no first-group word precedes "wa" within 3 words.
+        String msgText = REPORTED_CHAT_MSG_TEXT.replace("confirmation of terms.", "confirmation of terms. Pls ver.");
+        assertThat(scanBody("lex_pt-1", "chat", msgText)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("CHAT: a proximity hit inside message_text reports clean text and msg_text positions")
+    void chatChannel_proximityTerm_hitPositionResolvesToMsgText() {
+        String msgText = REPORTED_CHAT_MSG_TEXT.replace("Yday wa.", "Pode ver no grupo do whatsapp.");
+        List<TermMatchResult> results = scanBody("lex_pt-2", "chat", msgText);
+
+        assertThat(results).hasSize(1);
+        var span = results.getFirst().getMatches().getFirst().getSpan();
+        assertThat(span.getMatchedText()).isEqualTo("ver no grupo do whatsapp");
+        assertThat(msgText.substring(span.getStartCharIndex(), span.getEndCharIndex()))
+                .isEqualTo("ver no grupo do whatsapp");
+    }
+
+    @Test
+    @DisplayName("EMAIL: words separated only by tags are separate words for proximity (was one \\S+ token)")
+    void emailChannel_proximityTerm_tagsSeparateWords() {
+        String msgText = "<p>Pode ver</p><p>whatsapp</p>";
+        List<TermMatchResult> results = scanBody("lex_pt-3", "email", msgText);
+
+        assertThat(results).hasSize(1);
+        var span = results.getFirst().getMatches().getFirst().getSpan();
+        assertThat(span.getMatchedText()).isEqualTo("ver whatsapp");
+        assertThat(msgText.substring(span.getStartCharIndex(), span.getEndCharIndex()))
+                .isEqualTo("ver</p><p>whatsapp");
+    }
 }
