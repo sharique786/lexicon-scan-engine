@@ -173,6 +173,13 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
     private final CollapsingScannerPool scannerPool;
     /** close() runs twice in production (iterator end + task-completion listener); a pooled scanner must be returned once. */
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+    /** Per-phase time totals for this task — read by {@code PartitionProcessor} when the task ends. */
+    private final ScanPhaseTimings timings = new ScanPhaseTimings();
+
+    /** This instance's (task-local) phase timings: strip, bundle load, {@code hs_scan}, term evaluation. */
+    public ScanPhaseTimings timings() {
+        return timings;
+    }
 
     /**
      * A {@link DecisionTreeEvaluator.FeatureRowScanner} bound to one message —
@@ -185,7 +192,9 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
         // previous message's native text copies now (see MessageAreaText#prepared). Safe even if a caller still
         // used an older scanner afterwards — PreparedText just makes a new native copy on its next scan.
         releaseNativeTexts();
+        long stripStart = System.nanoTime();
         List<MessageAreaText> areaTexts = precomputeAreaTexts(message);
+        timings.addStrip(System.nanoTime() - stripStart);
         currentMessageAreaTexts = areaTexts;
         String messageId = message.getMessageId();
         return row -> {
@@ -401,7 +410,11 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
     private List<TermMatchResult> scanRow(FeatureDecisionRow row, List<MessageAreaText> areaTexts) {
         FeatureDefinition definition = FeatureDefinition.parseCached(row.getFeatureDefinitionJson());
         String feature = definition.getBody().getLexiconName();
+        timings.addFeatureScan();
+        long loadStart = System.nanoTime();
         HyperscanBundleLoader.LexiconBundle bundle = bundleLoader.load(feature);
+        long scanStart = System.nanoTime();
+        timings.addBundleLoad(scanStart - loadStart);
         Database database = bundle.database();
         TermExpressionMetadata metadata = bundle.metadata();
 
@@ -422,7 +435,11 @@ public final class FeatureScanOrchestrator implements AutoCloseable {
                     areaText));
         }
 
-        return resolveAndEvaluate(feature, metadata, allRawMatches, areaScans);
+        long evaluateStart = System.nanoTime();
+        timings.addHyperscan(evaluateStart - scanStart);
+        List<TermMatchResult> results = resolveAndEvaluate(feature, metadata, allRawMatches, areaScans);
+        timings.addTermEvaluation(System.nanoTime() - evaluateStart);
+        return results;
     }
 
     /**

@@ -273,11 +273,13 @@ public class ScanEngineJobRunner {
         // shuffle) and/or range-partition by feature set (one extra shuffle). See FeatureSetLayout. No effect on results.
         Dataset<Row> toScan = FeatureSetLayout.layout(joined,
                 properties.isPartitionByFeatureSet(), properties.isSortPartitionsByFeatureSet());
+        // Where scan time goes (strip / bundle load / hs_scan / term evaluation / ...), logged after the scan runs.
+        ScanPhaseMetrics phaseMetrics = ScanPhaseMetrics.register(spark.sparkContext());
         Dataset<MessageProcessingResult> results = toScan.mapPartitions(
                 new PartitionProcessor(broadcastFeatureToZipPath,
                         messagesConfig.maxAttachmentLimit(), cacheSizing.perPartition(), cacheSizing.sharedIdle(),
                         java.util.UUID.randomUUID().toString(), properties.getMaxTailChars(),
-                        broadcastFeatureDefinitionsByKey),
+                        broadcastFeatureDefinitionsByKey, phaseMetrics),
                 Encoders.kryo(MessageProcessingResult.class)
         ).persist(StorageLevel.MEMORY_AND_DISK_SER());
 
@@ -298,7 +300,8 @@ public class ScanEngineJobRunner {
         boolean writesSucceeded = false;
         try {
             runStageVoid("scan messages + write outputs",
-                    () -> writeOutputs(tableConfig, runtimeArgs, dataprocConfig.csv(), dataprocConfig.stageName(), results, stats));
+                    () -> writeOutputs(tableConfig, runtimeArgs, dataprocConfig.csv(), dataprocConfig.stageName(), results, stats,
+                            phaseMetrics));
             writesSucceeded = true;
         } finally {
             // Release cached/persisted data deterministically instead of leaving it to application exit.
@@ -433,7 +436,8 @@ public class ScanEngineJobRunner {
     // (non-serializable) runner the way a lambda referencing an instance field would.
     private void writeOutputs(BqTableConfig tableConfig, RuntimeArgs runtimeArgs,
                               DataprocConfig.CsvConfig csvConfig, String stageName,
-                              Dataset<MessageProcessingResult> results, RunStats stats) {
+                              Dataset<MessageProcessingResult> results, RunStats stats,
+                              ScanPhaseMetrics phaseMetrics) {
         // ONE pass over the results: runs the scan (persisting it) and counts every table's rows, so each write
         // below is sized from its real volume and a scan failure is reported here, not inside a BigQuery write.
         OutputRowCounts counts = runStage("scan messages + count output rows", () -> results.javaRDD()
@@ -442,6 +446,10 @@ public class ScanEngineJobRunner {
         log.info("Output rows: {} result(s), {} failed; summary/feature-hit rows {}, restricted detail {}, "
                         + "unrestricted detail {}", counts.results(), counts.errors(), counts.summary(),
                 counts.restrictedDetail(), counts.unrestrictedDetail());
+        // The scan has run by now (in this fold, or earlier in the debug count), so the accumulators are complete.
+        if (phaseMetrics != null && phaseMetrics.messages() > 0) {
+            log.info(phaseMetrics.report());
+        }
         long maxRowsPerLoadJob = properties.getBqMaxRowsPerLoadJob();
         BqWritePlan summaryPlan = BqWritePlan.forRows(
                 counts.summary(), properties.getBqSummaryRowsPerWritePartition(), maxRowsPerLoadJob);

@@ -213,6 +213,33 @@ class FeatureScanOrchestratorTest {
     }
 
     @Test
+    @DisplayName("records per-phase timings: one feature scan, with strip/load/scan/evaluation time")
+    void recordsPhaseTimings() {
+        String feature = "lex_bomb-timing";
+        byte[] dbBytes = compileAndSerialize(
+                new Expression("bomb", EnumSet.of(ExpressionFlag.SOM_LEFTMOST, ExpressionFlag.CASELESS), 1));
+        HyperscanBundleLoader loader = bundleLoader(feature, "gs://bucket/lex_bomb-timing.zip", dbBytes,
+                wrapResults(simpleTermJson(feature, 1, "bomb")));
+
+        try (FeatureScanOrchestrator orchestrator = new FeatureScanOrchestrator(loader, null)) {
+            ScanMessage message = new ScanMessage("msg-timing",
+                    new MessageSource("chat", "src", "sys", "conv-1"),
+                    new MessageContent(null, "<p>there is a bomb in the body</p>", "subject"),
+                    List.of(), new MessageProcessing(LocalDate.of(2026, 8, 16), "10"), "ds1", true);
+
+            assertThat(orchestrator.scannerFor(message)
+                    .scan(row("1", feature, defJson(feature, "Message Body")))).hasSize(1);
+
+            ScanPhaseTimings timings = orchestrator.timings();
+            assertThat(timings.featureScans()).isEqualTo(1);
+            assertThat(timings.stripNanos()).isPositive();
+            assertThat(timings.bundleLoadNanos()).isPositive();
+            assertThat(timings.hyperscanNanos()).isPositive();
+            assertThat(timings.termEvaluationNanos()).isPositive();
+        }
+    }
+
+    @Test
     @DisplayName("merges matches for the same term across multiple areas into ONE TermMatchResult")
     void mergesMatchesAcrossAreas() {
         String feature = "lex_bomb-2";

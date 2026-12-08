@@ -5,6 +5,7 @@ import com.db.macs3.ecomms.spectre.bq.ViewRowConverter;
 import com.db.macs3.ecomms.spectre.decision.DecisionTreeEvaluator;
 import com.db.macs3.ecomms.spectre.decision.FeatureGroupingService;
 import com.db.macs3.ecomms.spectre.decision.FeatureScanOrchestrator;
+import com.db.macs3.ecomms.spectre.decision.ScanPhaseTimings;
 import com.db.macs3.ecomms.spectre.gcs.GcsClient;
 import com.db.macs3.ecomms.spectre.hyperscan.HyperscanBundleLoader;
 import com.db.macs3.ecomms.spectre.hyperscan.SharedBundleCache;
@@ -101,6 +102,8 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
     private final int maxTailChars;
     /** key -> feature_definition JSON (see {@code FeatureSetLayout}); null when rows carry the JSON itself. */
     private final org.apache.spark.broadcast.Broadcast<Map<Integer, String>> featureDefinitionsByKey;
+    /** Run-wide per-phase timing accumulators; null = not collected. */
+    private final ScanPhaseMetrics phaseMetrics;
 
     /**
      * @param featureToZipPathBroadcast a Spark {@link org.apache.spark.broadcast.Broadcast} of the
@@ -144,6 +147,20 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
                               Long maxAttachmentSizeBytes, int maxCachedDatabasesPerPartition,
                               int maxSharedIdleBundles, String runId, int maxTailChars,
                               org.apache.spark.broadcast.Broadcast<Map<Integer, String>> featureDefinitionsByKey) {
+        this(featureToZipPathBroadcast, maxAttachmentSizeBytes, maxCachedDatabasesPerPartition, maxSharedIdleBundles,
+                runId, maxTailChars, featureDefinitionsByKey, null);
+    }
+
+    /**
+     * @param phaseMetrics driver-registered accumulators each task adds its per-phase timings to once, when it ends;
+     *                     null = timings are not collected
+     */
+    public PartitionProcessor(org.apache.spark.broadcast.Broadcast<Map<String, String>> featureToZipPathBroadcast,
+                              Long maxAttachmentSizeBytes, int maxCachedDatabasesPerPartition,
+                              int maxSharedIdleBundles, String runId, int maxTailChars,
+                              org.apache.spark.broadcast.Broadcast<Map<Integer, String>> featureDefinitionsByKey,
+                              ScanPhaseMetrics phaseMetrics) {
+        this.phaseMetrics = phaseMetrics;
         this.featureDefinitionsByKey = featureDefinitionsByKey;
         this.featureToZipPathBroadcast = featureToZipPathBroadcast;
         this.maxAttachmentSizeBytes = maxAttachmentSizeBytes;
@@ -179,11 +196,14 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
             // If Spark stops consuming early (task killed/interrupted, downstream failure, speculative
             // duplicate) the native Scanner scratch and every cached Hyperscan database would leak for
             // the life of the executor. Task completion always fires; close() is idempotent.
+            // The task's phase timings go to the accumulators exactly once: at iterator end, or here at task end.
+            Runnable flushTimings = flushOnce(orchestrator.timings());
             TaskContext taskContext = TaskContext.get();
             if (taskContext != null) {
                 final FeatureScanOrchestrator orchestratorToClose = orchestrator;
                 final HyperscanBundleLoader loaderToClose = bundleLoader;
                 taskContext.addTaskCompletionListener(ctx -> {
+                    flushTimings.run();
                     closeQuietly(orchestratorToClose);
                     closeQuietly(loaderToClose);
                 });
@@ -198,13 +218,15 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
                 lookaheadBuffer.add(row);
                 collectDistinctFeatures(row, definitionsByKey(), distinctFeatures);
             }
+            long prefetchStart = System.nanoTime();
             bundleLoader.prefetch(distinctFeatures);
+            orchestrator.timings().addPrefetch(System.nanoTime() - prefetchStart);
 
             // LAZY: one result is built per next() call, so only one message's matches/JSON is on the
             // heap at a time (Spark consumes/serialises each result before pulling the next). The
             // orchestrator/loader are closed when the iterator is exhausted or fails.
             return new StreamingResults(partitionId, partitionStart, lookaheadBuffer.iterator(), partitionRows,
-                    orchestrator, bundleLoader);
+                    orchestrator, bundleLoader, flushTimings);
         } catch (RuntimeException e) {
             closeQuietly(orchestrator);
             closeQuietly(bundleLoader);
@@ -232,6 +254,16 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
         }
     }
 
+    /** Adds {@code timings} to the run's accumulators on the first call only; a no-op without metrics. */
+    private Runnable flushOnce(ScanPhaseTimings timings) {
+        java.util.concurrent.atomic.AtomicBoolean flushed = new java.util.concurrent.atomic.AtomicBoolean();
+        return () -> {
+            if (phaseMetrics != null && flushed.compareAndSet(false, true)) {
+                phaseMetrics.add(timings);
+            }
+        };
+    }
+
     private static void closeQuietly(AutoCloseable closeable) {
         if (closeable != null) {
             try {
@@ -253,12 +285,15 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
         private final Iterator<Row> rest;
         private final FeatureScanOrchestrator orchestrator;
         private final HyperscanBundleLoader bundleLoader;
+        private final Runnable flushTimings;
         private long processed;
         private long failed;
         private boolean closed;
 
         StreamingResults(int partitionId, Instant partitionStart, Iterator<Row> lookahead, Iterator<Row> rest,
-                         FeatureScanOrchestrator orchestrator, HyperscanBundleLoader bundleLoader) {
+                         FeatureScanOrchestrator orchestrator, HyperscanBundleLoader bundleLoader,
+                         Runnable flushTimings) {
+            this.flushTimings = flushTimings;
             this.partitionId = partitionId;
             this.partitionStart = partitionStart;
             this.lookahead = lookahead;
@@ -292,6 +327,7 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
                 MessageProcessingResult result = processOneRow(row, orchestrator);
                 logIfSlow(partitionId, row, result, messageStartNanos);
                 processed++;
+                orchestrator.timings().addMessage(result.isError());
                 if (result.isError()) {
                     failed++;
                 }
@@ -307,6 +343,7 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
         private void close() {
             if (!closed) {
                 closed = true;
+                flushTimings.run();
                 closeQuietly(orchestrator);
                 closeQuietly(bundleLoader);
             }
@@ -337,7 +374,9 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
     private MessageProcessingResult processOneRow(Row row, FeatureScanOrchestrator orchestrator) {
         boolean restricted = row.getAs(JoinedRowColumns.RESTRICTED);
         String datasetPartitionValue = row.getAs(JoinedRowColumns.DATASET_PARTITION_VALUE_FOR_OUTPUT);
+        long convertStart = System.nanoTime();
         ScanMessage message = MessageRowConverter.fromRow(row, datasetPartitionValue, restricted);
+        orchestrator.timings().addConvert(System.nanoTime() - convertStart);
 
         MessageProcessingResult result;
         try {
@@ -368,7 +407,10 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
                 + message.getMessageId());
         LocalDate datasetPartitionValueDate = parseDatasetPartitionValueDate(datasetPartitionValue, message.getMessageId());
 
+        ScanPhaseTimings timings = orchestrator.timings();
+        long readStart = System.nanoTime();
         List<FeatureDecisionRow> viewRows = readViewRows(row, definitionsByKey());
+        timings.addConvert(System.nanoTime() - readStart);
 
         String processId = viewRows.getFirst().getProcessId();
         // pipelineExecId/createdBy are not view columns — carried through as extra columns
@@ -382,10 +424,21 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
                 "pipeline_exec_id_for_output is null/blank for message_id=" + message.getMessageId());
         requireNonBlank(createdBy, "created_by_for_output is null/blank for message_id=" + message.getMessageId());
 
-        MessageEvaluationResult evaluation = evaluateMessage(message, orchestrator, viewRows);
+        long groupStart = System.nanoTime();
+        List<FeatureGroup> orderedGroups = FeatureGroupingService.groupAndOrder(viewRows);
+        long evaluateStart = System.nanoTime();
+        timings.addConvert(evaluateStart - groupStart);
+        // Includes HTML stripping (scannerFor), bundle loads, hs_scan and term evaluation — timed separately inside.
+        MessageEvaluationResult evaluation = DecisionTreeEvaluator.evaluate(
+                message.getMessageId(), orderedGroups, orchestrator.scannerFor(message));
+        long outputStart = System.nanoTime();
+        timings.addDecisionTree(outputStart - evaluateStart);
 
-        return buildOutputResult(message, restricted, datasetPartitionValue, datasetPartitionValueDate,
-                processId, pipelineExecId, createdBy, viewRows.getFirst().getFeatureTaggingType(), evaluation);
+        MessageProcessingResult result = buildOutputResult(message, restricted, datasetPartitionValue,
+                datasetPartitionValueDate, processId, pipelineExecId, createdBy,
+                viewRows.getFirst().getFeatureTaggingType(), evaluation);
+        timings.addOutput(System.nanoTime() - outputStart);
+        return result;
     }
 
     private static void requireNonBlank(String value, String errorMessage) {
@@ -415,13 +468,6 @@ public final class PartitionProcessor implements MapPartitionsFunction<Row, Mess
     /** Executor-local broadcast value (no fetch per call), or null when rows carry the JSON. */
     private Map<Integer, String> definitionsByKey() {
         return featureDefinitionsByKey == null ? null : featureDefinitionsByKey.value();
-    }
-
-    private static MessageEvaluationResult evaluateMessage(ScanMessage message, FeatureScanOrchestrator orchestrator,
-                                                            List<FeatureDecisionRow> viewRows) {
-        List<FeatureGroup> orderedGroups = FeatureGroupingService.groupAndOrder(viewRows);
-        DecisionTreeEvaluator.FeatureRowScanner scanner = orchestrator.scannerFor(message);
-        return DecisionTreeEvaluator.evaluate(message.getMessageId(), orderedGroups, scanner);
     }
 
     private static MessageProcessingResult buildOutputResult(ScanMessage message, boolean restricted,

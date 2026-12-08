@@ -513,6 +513,8 @@ Sized for millions of messages, thousands of lexicon bundles, and a **shared** D
 - **Scanning is never parallelised internally.** It is CPU-bound native (JNI) work; virtual threads would pin their carrier and add only overhead, and would take CPU beyond what YARN allocated on a shared cluster. Scanning stays as parallel as Spark's one-task-per-core scheduling.
 - **Two independent skew sources:** attachment/body size, and applicable-feature count per message. `SparkSessionConfig` sets AQE and skew-join thresholds explicitly (see §15) rather than trusting shared-cluster defaults.
 - **Broadcast join** on the view's distinct `message_id`s restricts the AVRO read; the view is cached because it is used twice.
+- **One scan `mapPartitions`, deliberately.** Splitting `PartitionProcessor` into several chained `mapPartitions` (HTML handling → scanning → output rows) gains nothing: chained narrow transformations run in the same task, one row at a time, so parallelism is unchanged and the split only risks an extra Kryo round trip per message. A shuffle between the steps (e.g. regrouping by bundle) would copy every message's text once per feature (~1B rows at 10M × 100) and break the per-message decision tree. The view read, grouping and join are already Spark SQL, and output rows already come from separate mappers over the persisted results.
+- **Phase timing.** Every run logs one `Scan phase breakdown` line after the scan: total task time, % and µs per message for prefetch, row conversion + grouping, HTML stripping, bundle load, `hs_scan`, Java term evaluation, the rest of the decision tree, and output-row building (`ScanPhaseMetrics`, Spark accumulators; a retried task counts twice). Use it to pick the next optimisation.
 
 ---
 
