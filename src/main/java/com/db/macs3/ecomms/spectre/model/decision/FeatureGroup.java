@@ -14,6 +14,8 @@ import java.util.Objects;
  * composite/NoiseReduction feature grouping several lexicon sub-features
  * combined by {@link #getOperator}.
  *
+ * <p>Groups are scoped to one {@code policy_id}: the same {@code featureId} under two policies forms two groups.
+ *
  * <p>See {@code FeatureGroupingService} for how raw view rows are grouped
  * into these, and {@code DecisionTreeEvaluator} for how they are evaluated
  * (NoiseReduction → Disclaimer → Lexicon, with a noise-reduction
@@ -30,6 +32,8 @@ public class FeatureGroup implements Serializable {
     private boolean isNoiseReduction;
     private String operator;
     private List<FeatureDecisionRow> members;
+    private Long policyId;
+    private String policyName;
 
     /**
      * @param featureId        groups {@link #getMembers} — all share this value; LONG, matching
@@ -49,6 +53,18 @@ public class FeatureGroup implements Serializable {
      */
     public FeatureGroup(Long featureId, String featureName, String featureType,
                         boolean isNoiseReduction, String operator, List<FeatureDecisionRow> members) {
+        this(featureId, featureName, featureType, isNoiseReduction, operator, members, null, null);
+    }
+
+    /**
+     * As above, plus the {@code policy_id}/{@code policy_name} every member shares. A group is one feature WITHIN
+     * one policy: the same {@code featureId} under two policies is two groups, evaluated independently.
+     */
+    public FeatureGroup(Long featureId, String featureName, String featureType,
+                        boolean isNoiseReduction, String operator, List<FeatureDecisionRow> members,
+                        Long policyId, String policyName) {
+        this.policyId = policyId;
+        this.policyName = policyName;
         if (members == null || members.isEmpty()) {
             throw new IllegalArgumentException("FeatureGroup requires at least one member row for featureId=" + featureId);
         }
@@ -108,6 +124,23 @@ public class FeatureGroup implements Serializable {
         this.members = members;
     }
 
+    /** The policy this group belongs to; null when the view row carries none (all such rows form one policy). */
+    public Long getPolicyId() {
+        return policyId;
+    }
+
+    public void setPolicyId(Long policyId) {
+        this.policyId = policyId;
+    }
+
+    public String getPolicyName() {
+        return policyName;
+    }
+
+    public void setPolicyName(String policyName) {
+        this.policyName = policyName;
+    }
+
     /**
      * @return true iff {@link #getFeatureType} is {@code disclaimer} (case-insensitive).
      */
@@ -136,18 +169,22 @@ public class FeatureGroup implements Serializable {
                 && Objects.equals(featureName, other.featureName)
                 && Objects.equals(featureType, other.featureType)
                 && Objects.equals(operator, other.operator)
-                && Objects.equals(members, other.members);
+                && Objects.equals(members, other.members)
+                && Objects.equals(policyId, other.policyId)
+                && Objects.equals(policyName, other.policyName);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(featureId, featureName, featureType, isNoiseReduction, operator, members);
+        return Objects.hash(featureId, featureName, featureType, isNoiseReduction, operator, members, policyId,
+                policyName);
     }
 
     @Override
     public String toString() {
         return "FeatureGroup[featureId=" + featureId + ", featureName=" + featureName
                 + ", featureType=" + featureType + ", isNoiseReduction=" + isNoiseReduction
-                + ", operator=" + operator + ", members=" + members + "]";
+                + ", operator=" + operator + ", policyId=" + policyId + ", policyName=" + policyName
+                + ", members=" + members + "]";
     }
 }

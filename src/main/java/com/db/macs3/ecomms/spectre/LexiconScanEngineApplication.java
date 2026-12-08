@@ -1,10 +1,8 @@
 package com.db.macs3.ecomms.spectre;
 
-import com.db.macs3.ecomms.spectre.config.ScanEngineProperties;
 import com.db.macs3.ecomms.spectre.spark.ScanEngineJobRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 
 /**
@@ -33,7 +31,6 @@ import org.springframework.context.ConfigurableApplicationContext;
  * meaningfully serialisable across a cluster).
  */
 @SpringBootApplication
-@EnableConfigurationProperties(ScanEngineProperties.class)
 public class LexiconScanEngineApplication {
 
     /**
@@ -44,14 +41,15 @@ public class LexiconScanEngineApplication {
      *             argument parsing is bypassed for these (they look like
      *             {@code --key=value} but are job arguments, not
      *             {@code --spring.*} style properties) — they are read
-     *             directly from {@code args} after the Spring context starts.
+     *             from {@code ApplicationArguments} while the context starts, into the
+     *             {@code RuntimeArgs}/{@code DataprocConfig} beans (see {@code ScanEngineConfiguration}).
      */
-    public static void main(String[] args) throws java.io.IOException {
+    public static void main(String[] args) {
         ConfigurableApplicationContext context = SpringApplication.run(LexiconScanEngineApplication.class, args);
 
         try (context) {
             ScanEngineJobRunner runner = context.getBean(ScanEngineJobRunner.class);
-            runner.run(args);
+            runner.run();
         }
     }
 }

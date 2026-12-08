@@ -1,29 +1,33 @@
 package com.db.macs3.ecomms.spectre.config;
 
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.gliwka.hyperscan.wrapper.CollapsingScanner;
-import org.springframework.boot.context.properties.ConfigurationProperties;
+
+import java.io.Serial;
+import java.io.Serializable;
 
 /**
- * Spring-bound job-infrastructure configuration — everything NOT supplied per invocation by
- * {@link RuntimeArgs} or the {@link DataprocConfig} YAML. Bound from the {@code scan-engine:} block of
- * {@code application.yml} in production and {@code application-test.yml} for tests.
+ * Job-infrastructure tuning — the {@code spectre.engine.scan-engine:} block of the {@link DataprocConfig} YAML
+ * ({@code --config_file_path}), at the same level as {@code bigquery:}. It used to be the {@code scan-engine:} block
+ * of {@code application.yml}; moving it into the per-run config file lets it change without rebuilding the jar.
  *
- * <p>Every property is bound the same way: JavaBean binding through its setter, with Spring's relaxed names
- * ({@code max-tail-chars} -> {@link #setMaxTailChars}). The field initialisers are the defaults used when a key
- * is absent. Do NOT add {@code @Value} to these fields: {@code @Value} ignores the {@code scan-engine} prefix
- * (so {@code ${max-tail-chars}} looks up a top-level key that does not exist) and only ever produced the default.
- * {@code ScanEnginePropertiesTest} binds the real {@code application.yml} and checks every key.
+ * <p>Bound by Jackson through the {@code @JsonProperty} setters (kebab-case keys, e.g. {@code max-tail-chars}). The
+ * field initialisers are the defaults for an absent key or an absent block, and equal the values the old
+ * {@code application.yml} carried, so a config file without the block behaves as before. An UNKNOWN key in the block
+ * fails the config parse ({@link #rejectUnknown}) rather than being silently ignored — a misspelt tuning key would
+ * otherwise quietly fall back to its default.
  *
- * <p>{@code maxAttachmentSizeBytes} and {@code stageName} used to live here but are now sourced from the
- * {@link DataprocConfig} YAML instead — {@code spectre.engine.messages.max-attachment-limit}
- * ({@link DataprocConfig.MessagesGcsConfig#maxAttachmentLimit()}) and {@code spectre.engine.stage-name}
- * ({@link DataprocConfig#stageName()}) — since both are per-pipeline-execution values.
+ * <p>Also a Spring bean (see {@code ScanEngineConfiguration}), built from the parsed {@link DataprocConfig}.
  */
-@ConfigurationProperties(prefix = "scan-engine")
-public class ScanEngineProperties {
+public class ScanEngineProperties implements Serializable {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
 
     /** {@code max-cached-databases-per-partition}: bundles each partition's own LRU holds — see {@code HyperscanBundleLoader}. */
-    private int maxCachedDatabasesPerPartition = 20;
+    private int maxCachedDatabasesPerPartition = 50;
 
     /**
      * {@code shared-bundle-cache-enabled}: share loaded Hyperscan bundles between all tasks of one executor (see
@@ -42,7 +46,7 @@ public class ScanEngineProperties {
      * {@code sort-partitions-by-feature-set}: sort each partition's messages by their feature set before scanning, so
      * messages needing the same bundles run back to back. Pure ordering — no effect on results.
      */
-    private boolean sortPartitionsByFeatureSet = true;
+    private boolean sortPartitionsByFeatureSet = false;
 
     /**
      * {@code partition-by-feature-set}: range-partition messages by feature set (with {@code message_id} as
@@ -86,6 +90,7 @@ public class ScanEngineProperties {
         return autoSizeBundleCache;
     }
 
+    @JsonProperty("auto-size-bundle-cache")
     public void setAutoSizeBundleCache(boolean autoSizeBundleCache) {
         this.autoSizeBundleCache = autoSizeBundleCache;
     }
@@ -94,6 +99,7 @@ public class ScanEngineProperties {
         return bqSummaryRowsPerWritePartition;
     }
 
+    @JsonProperty("bq-summary-rows-per-write-partition")
     public void setBqSummaryRowsPerWritePartition(int bqSummaryRowsPerWritePartition) {
         this.bqSummaryRowsPerWritePartition = bqSummaryRowsPerWritePartition;
     }
@@ -102,6 +108,7 @@ public class ScanEngineProperties {
         return bqDetailRowsPerWritePartition;
     }
 
+    @JsonProperty("bq-detail-rows-per-write-partition")
     public void setBqDetailRowsPerWritePartition(int bqDetailRowsPerWritePartition) {
         this.bqDetailRowsPerWritePartition = bqDetailRowsPerWritePartition;
     }
@@ -110,6 +117,7 @@ public class ScanEngineProperties {
         return bqAuditRowsPerWritePartition;
     }
 
+    @JsonProperty("bq-audit-rows-per-write-partition")
     public void setBqAuditRowsPerWritePartition(int bqAuditRowsPerWritePartition) {
         this.bqAuditRowsPerWritePartition = bqAuditRowsPerWritePartition;
     }
@@ -118,6 +126,7 @@ public class ScanEngineProperties {
         return bqMaxRowsPerLoadJob;
     }
 
+    @JsonProperty("bq-max-rows-per-load-job")
     public void setBqMaxRowsPerLoadJob(long bqMaxRowsPerLoadJob) {
         this.bqMaxRowsPerLoadJob = bqMaxRowsPerLoadJob;
     }
@@ -126,6 +135,7 @@ public class ScanEngineProperties {
         return maxCachedDatabasesPerPartition;
     }
 
+    @JsonProperty("max-cached-databases-per-partition")
     public void setMaxCachedDatabasesPerPartition(int maxCachedDatabasesPerPartition) {
         this.maxCachedDatabasesPerPartition = maxCachedDatabasesPerPartition;
     }
@@ -134,6 +144,7 @@ public class ScanEngineProperties {
         return sharedBundleCacheEnabled;
     }
 
+    @JsonProperty("shared-bundle-cache-enabled")
     public void setSharedBundleCacheEnabled(boolean sharedBundleCacheEnabled) {
         this.sharedBundleCacheEnabled = sharedBundleCacheEnabled;
     }
@@ -142,6 +153,7 @@ public class ScanEngineProperties {
         return maxSharedIdleBundlesPerExecutor;
     }
 
+    @JsonProperty("max-shared-idle-bundles-per-executor")
     public void setMaxSharedIdleBundlesPerExecutor(int maxSharedIdleBundlesPerExecutor) {
         this.maxSharedIdleBundlesPerExecutor = maxSharedIdleBundlesPerExecutor;
     }
@@ -150,6 +162,7 @@ public class ScanEngineProperties {
         return sortPartitionsByFeatureSet;
     }
 
+    @JsonProperty("sort-partitions-by-feature-set")
     public void setSortPartitionsByFeatureSet(boolean sortPartitionsByFeatureSet) {
         this.sortPartitionsByFeatureSet = sortPartitionsByFeatureSet;
     }
@@ -158,6 +171,7 @@ public class ScanEngineProperties {
         return partitionByFeatureSet;
     }
 
+    @JsonProperty("partition-by-feature-set")
     public void setPartitionByFeatureSet(boolean partitionByFeatureSet) {
         this.partitionByFeatureSet = partitionByFeatureSet;
     }
@@ -166,6 +180,7 @@ public class ScanEngineProperties {
         return maxTailChars;
     }
 
+    @JsonProperty("max-tail-chars")
     public void setMaxTailChars(int maxTailChars) {
         this.maxTailChars = maxTailChars;
     }
@@ -174,8 +189,40 @@ public class ScanEngineProperties {
         return createdBy;
     }
 
+    @JsonProperty("created-by")
     public void setCreatedBy(String createdBy) {
         this.createdBy = createdBy;
+    }
+
+    /** Any key without a property above: fail the parse, naming it. */
+    @JsonAnySetter
+    void rejectUnknown(String key, Object value) {
+        throw new IllegalArgumentException("Unknown spectre.engine.scan-engine property '" + key + "'");
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        return this == obj || (obj instanceof ScanEngineProperties o
+                && maxCachedDatabasesPerPartition == o.maxCachedDatabasesPerPartition
+                && sharedBundleCacheEnabled == o.sharedBundleCacheEnabled
+                && maxSharedIdleBundlesPerExecutor == o.maxSharedIdleBundlesPerExecutor
+                && sortPartitionsByFeatureSet == o.sortPartitionsByFeatureSet
+                && partitionByFeatureSet == o.partitionByFeatureSet
+                && maxTailChars == o.maxTailChars
+                && java.util.Objects.equals(createdBy, o.createdBy)
+                && autoSizeBundleCache == o.autoSizeBundleCache
+                && bqSummaryRowsPerWritePartition == o.bqSummaryRowsPerWritePartition
+                && bqDetailRowsPerWritePartition == o.bqDetailRowsPerWritePartition
+                && bqAuditRowsPerWritePartition == o.bqAuditRowsPerWritePartition
+                && bqMaxRowsPerLoadJob == o.bqMaxRowsPerLoadJob);
+    }
+
+    @Override
+    public int hashCode() {
+        return java.util.Objects.hash(maxCachedDatabasesPerPartition, sharedBundleCacheEnabled,
+                maxSharedIdleBundlesPerExecutor, sortPartitionsByFeatureSet, partitionByFeatureSet, maxTailChars,
+                createdBy, autoSizeBundleCache, bqSummaryRowsPerWritePartition, bqDetailRowsPerWritePartition,
+                bqAuditRowsPerWritePartition, bqMaxRowsPerLoadJob);
     }
 
     @Override

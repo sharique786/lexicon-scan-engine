@@ -76,11 +76,12 @@ public final class FeatureDecisionViewReader {
                 .option("filter", filter)
                 .load();
 
-        // Only the columns ViewRowConverter reads (projection is pushed down to BigQuery). A column the view
-        // lacks is skipped rather than failing the job — ViewRowConverter already tolerates an absent field.
-        java.util.Set<String> available = new java.util.HashSet<>(java.util.Arrays.asList(raw.columns()));
+        // Only the columns ViewRowConverter reads (projection is pushed down to BigQuery). Every one of them is
+        // required: the view is read on the executors, where a missing column used to surface only as per-message
+        // NullPointerExceptions while the job itself "succeeded". Checked here, on the driver, against the schema
+        // alone (no data read), so the job fails before any scan and ScanEngineJobRunner records it as FAILED.
+        requireColumns(raw.columns(), tableConfig.fullyQualifiedViewName());
         org.apache.spark.sql.Column[] selected = BqColumns.View.READ_COLUMNS.stream()
-                .filter(available::contains)
                 .map(functions::col)
                 .toArray(org.apache.spark.sql.Column[]::new);
         Dataset<Row> projected = raw.select(selected);
@@ -93,6 +94,20 @@ public final class FeatureDecisionViewReader {
             log.info("Reading {}.{} with filter: {}", tableConfig.bqDataset(), tableConfig.bqViewName(), filter);
         }
         return projected;
+    }
+
+    /**
+     * @throws IllegalStateException naming every {@link BqColumns.View#READ_COLUMNS} column absent from {@code columns}
+     */
+    static void requireColumns(String[] columns, String viewName) {
+        java.util.Set<String> available = new java.util.HashSet<>(java.util.Arrays.asList(columns));
+        java.util.List<String> missing = BqColumns.View.READ_COLUMNS.stream()
+                .filter(column -> !available.contains(column))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException("BigQuery view " + viewName + " is missing required column(s) " + missing
+                    + "; available columns: " + java.util.Arrays.toString(columns));
+        }
     }
 
     /** Single-quoted SQL string literal with backslashes and single quotes escaped. */

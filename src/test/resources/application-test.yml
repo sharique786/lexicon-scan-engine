@@ -5,10 +5,6 @@
 # Spring-bound config — they come from a DataprocConfig YAML file per run
 # (see RuntimeArgsTest/BqTableConfigTest for equivalent test fixtures built
 # directly in Java instead of via this properties file).
-scan-engine:
-  max-cached-databases-per-partition: 5
-  created-by: lexicon-scan-engine-test
-
 spring:
   main:
     web-application-type: none

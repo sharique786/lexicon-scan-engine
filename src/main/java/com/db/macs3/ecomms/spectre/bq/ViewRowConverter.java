@@ -20,7 +20,7 @@ import java.io.Serializable;
  * underlying column names at all.
  *
  * <p><b>Not every column is STRING:</b> {@code dataset_partition}/{@code feature_partition_value} are DATE,
- * {@code feature_id} is LONG (INTEGER) and {@code is_noise_reduction} is BOOLEAN. {@link RowReaders#getDateOrNull},
+ * {@code feature_id}/{@code policy_id} are LONG (INTEGER) and {@code is_noise_reduction} is BOOLEAN. {@link RowReaders#getDateOrNull},
  * {@link RowReaders#getLongOrNull} and {@link RowReaders#getBooleanOrDefault} read those four; every other column is
  * STRING and uses {@link RowReaders#getStringOrNull}.
  */
@@ -58,7 +58,9 @@ public final class ViewRowConverter implements Serializable {
                 RowReaders.getStringOrNull(row, BqColumns.View.OPERATOR),
                 featureDefinition(row, definitionsByKey),
                 RowReaders.getDateOrNull(row, BqColumns.View.FEATURE_PARTITION_VALUE),
-                RowReaders.getLongAsStringOrNull(row, BqColumns.View.POLICY_ENGINE_ID)
+                RowReaders.getLongAsStringOrNull(row, BqColumns.View.POLICY_ENGINE_ID),
+                RowReaders.getLongOrNull(row, BqColumns.View.POLICY_ID),
+                RowReaders.getStringOrNull(row, BqColumns.View.POLICY_NAME)
         );
     }
 

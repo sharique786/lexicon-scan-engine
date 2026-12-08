@@ -10,6 +10,7 @@ import com.db.macs3.ecomms.spectre.model.match.TermMatchResult;
 import com.db.macs3.ecomms.spectre.model.view.FeatureDecisionRow;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,13 +21,19 @@ import java.util.Map;
  * → Disclaimer → Lexicon ordering, a noise-reduction short-circuit rule, and
  * disclaimer-precedence suppression.
  *
- * <h2>Noise reduction: evaluated group-by-group, short-circuits on first hit</h2>
+ * <h2>Policies: one independent decision tree each</h2>
+ * <p>Groups are scoped to a {@code policy_id} (see {@code FeatureGroupingService}), and each policy is evaluated as
+ * its own tree: a NoiseReduction hit stops only the rest of THAT policy, and a disclaimer suppresses only Lexicon
+ * matches of THAT policy. Other policies of the same message are always evaluated. A lexicon used by several
+ * policies is scanned once per message and its result reused.
+ *
+ * <h2>Noise reduction: evaluated group-by-group, short-circuits (within its policy) on first hit</h2>
  * <p>Each NoiseReduction-category group is evaluated independently, using
  * ONLY its own {@link FeatureGroup#getOperator()} across its own members —
  * there is no additional combination operator ACROSS different
  * {@code featureId}s. Groups are evaluated in order; the moment any one of
- * them is a hit, evaluation stops immediately — no further NoiseReduction
- * group, the Disclaimer group, and every Lexicon group are simply never
+ * them is a hit, evaluation of that POLICY stops immediately — its further
+ * NoiseReduction groups, its Disclaimer group, and its Lexicon groups are simply never
  * evaluated, not evaluated-and-ignored.
  *
  * <h2>Disclaimer: a precedence lexicon</h2>
@@ -56,7 +63,7 @@ public final class DecisionTreeEvaluator {
 
     /**
      * @param messageId     the message being evaluated, for the result's identity
-     * @param orderedGroups from {@code FeatureGroupingService.groupAndOrder} — MUST already
+     * @param orderedGroups from {@code FeatureGroupingService.groupAndOrder} — within each policy, MUST already
      *                      be in NoiseReduction → Disclaimer → Lexicon order; this method
      *                      does not re-sort
      * @param scanner       scans one row on demand
@@ -64,27 +71,89 @@ public final class DecisionTreeEvaluator {
     public static MessageEvaluationResult evaluate(String messageId, List<FeatureGroup> orderedGroups,
                                                    FeatureRowScanner scanner) {
         List<GroupEvaluationResult> evaluatedGroups = new ArrayList<>();
-        List<TermMatchResult> disclaimerMatches = new ArrayList<>();
+        // One entry per policy_id (null is a valid key: rows without a policy form one policy).
+        Map<Long, PolicyState> policies = new LinkedHashMap<>();
+        FeatureRowScanner memoScanner = memoizing(scanner);
 
         for (FeatureGroup group : orderedGroups) {
-            GroupEvaluationResult groupResult = evaluateGroup(group, scanner);
+            PolicyState policy = policies.computeIfAbsent(group.getPolicyId(), k -> new PolicyState());
+            if (policy.shortCircuited) {
+                // A NoiseReduction hit earlier in THIS policy: its remaining groups are never evaluated. Other
+                // policies are unaffected and continue below.
+                continue;
+            }
+            GroupEvaluationResult groupResult = evaluateGroup(group, memoScanner);
             evaluatedGroups.add(groupResult);
 
             if (group.isNoiseReduction() && groupResult.isHit()) {
-                // Short-circuit: every later group (further NoiseReduction, Disclaimer,
-                // all Lexicon) is never evaluated at all.
-                return new MessageEvaluationResult(messageId, evaluatedGroups, true, List.of(), Map.of(), 0);
-            }
-            if (group.isDisclaimer()) {
-                disclaimerMatches.addAll(flatten(groupResult));
+                policy.shortCircuited = true;
+            } else if (group.isDisclaimer()) {
+                policy.disclaimerMatches.addAll(flatten(groupResult));
             }
         }
 
-        List<AreaMatch> disclaimerSpans = flattenSpans(disclaimerMatches);
-        SuppressionOutcome outcome = suppressDisclaimerOverlapsAcrossGroups(evaluatedGroups, disclaimerSpans);
+        // Suppression is per policy: a disclaimer only suppresses Lexicon matches of its own policy.
+        Map<Long, List<TermMatchResult>> finalByFeatureId = new LinkedHashMap<>();
+        List<TermMatchResult> allDisclaimerMatches = new ArrayList<>();
+        int totalSuppressed = 0;
+        for (PolicyState policy : policies.values()) {
+            allDisclaimerMatches.addAll(policy.disclaimerMatches);
+        }
+        for (GroupEvaluationResult groupResult : evaluatedGroups) {
+            FeatureGroup group = groupResult.getGroup();
+            if (group.isNoiseReduction() || group.isDisclaimer()) {
+                continue;
+            }
+            List<AreaMatch> disclaimerSpans = flattenSpans(policies.get(group.getPolicyId()).disclaimerMatches);
+            Suppression suppression = suppressDisclaimerOverlaps(flatten(groupResult), disclaimerSpans);
+            totalSuppressed += suppression.suppressedCount();
+            groupResult.setSurvivingLexiconMatches(suppression.kept());
+            if (!suppression.kept().isEmpty()) {
+                // The same feature_id can be evaluated under several policies: keep each term once.
+                mergeByTermId(finalByFeatureId.computeIfAbsent(group.getFeatureId(), k -> new ArrayList<>()),
+                        suppression.kept());
+            }
+        }
 
-        return new MessageEvaluationResult(
-                messageId, evaluatedGroups, false, disclaimerMatches, outcome.finalByFeatureId(), outcome.totalSuppressed());
+        boolean anyShortCircuited = policies.values().stream().anyMatch(p -> p.shortCircuited);
+        return new MessageEvaluationResult(messageId, evaluatedGroups, anyShortCircuited, allDisclaimerMatches,
+                finalByFeatureId, totalSuppressed);
+    }
+
+    /** Per-policy decision-tree state. */
+    private static final class PolicyState {
+        private boolean shortCircuited;
+        private final List<TermMatchResult> disclaimerMatches = new ArrayList<>();
+    }
+
+    private static void mergeByTermId(List<TermMatchResult> target, List<TermMatchResult> additions) {
+        for (TermMatchResult addition : additions) {
+            if (target.stream().noneMatch(existing -> existing.getTermId().equals(addition.getTermId()))) {
+                target.add(addition);
+            }
+        }
+    }
+
+    /**
+     * The same lexicon can be a member of several policies' groups. Its scan result depends only on the message and
+     * the row's lexicon/definition, so it is scanned once per message and reused — without this a lexicon applied
+     * under N policies would be scanned N times.
+     */
+    private static FeatureRowScanner memoizing(FeatureRowScanner scanner) {
+        Map<ScanKey, List<TermMatchResult>> cache = new HashMap<>();
+        return row -> {
+            ScanKey key = new ScanKey(row.getFeaturesToApply(), row.getFeaturesToApplyId(), row.getFeatureDefinitionJson());
+            List<TermMatchResult> cached = cache.get(key);
+            if (cached == null) {
+                cached = scanner.scan(row);
+                cached = cached == null ? List.of() : cached;
+                cache.put(key, cached);
+            }
+            return cached;
+        };
+    }
+
+    private record ScanKey(String featuresToApply, Long featuresToApplyId, String featureDefinitionJson) {
     }
 
     private static List<AreaMatch> flattenSpans(List<TermMatchResult> termMatches) {
@@ -93,29 +162,6 @@ public final class DecisionTreeEvaluator {
             spans.addAll(termMatch.getMatches());
         }
         return spans;
-    }
-
-    /**
-     * One record per {@link #suppressDisclaimerOverlapsAcrossGroups} call: the surviving Lexicon matches and how many were suppressed.
-     */
-    private record SuppressionOutcome(Map<Long, List<TermMatchResult>> finalByFeatureId, int totalSuppressed) {
-    }
-
-    private static SuppressionOutcome suppressDisclaimerOverlapsAcrossGroups(List<GroupEvaluationResult> evaluatedGroups,
-                                                                             List<AreaMatch> disclaimerSpans) {
-        Map<Long, List<TermMatchResult>> finalByFeatureId = new LinkedHashMap<>();
-        int totalSuppressed = 0;
-        for (GroupEvaluationResult groupResult : evaluatedGroups) {
-            if (groupResult.getGroup().isNoiseReduction() || groupResult.getGroup().isDisclaimer()) {
-                continue;
-            }
-            Suppression suppression = suppressDisclaimerOverlaps(flatten(groupResult), disclaimerSpans);
-            totalSuppressed += suppression.suppressedCount();
-            if (!suppression.kept().isEmpty()) {
-                finalByFeatureId.put(groupResult.getGroup().getFeatureId(), suppression.kept());
-            }
-        }
-        return new SuppressionOutcome(finalByFeatureId, totalSuppressed);
     }
 
     // ── Group evaluation ─────────────────────────────────────────────────────

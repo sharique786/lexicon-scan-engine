@@ -111,7 +111,8 @@ class ScanEngineJobRunnerTest {
         DataprocConfig dataprocConfig = dataprocConfig();
         BqTableConfig tableConfig = dataprocConfig.bigquery();
         ScanEngineJobRunner runner = new ScanEngineJobRunner(
-                new GcsClient(), new ScanEngineProperties(), spark, javaSparkContext);
+                new GcsClient(), new ScanEngineProperties(), spark, javaSparkContext,
+                runtimeArgs, dataprocConfig, tableConfig);
         ScanEngineJobRunner.RunStats stats = new ScanEngineJobRunner.RunStats();
 
         try (MockedStatic<FeatureDecisionViewReader> viewReader = Mockito.mockStatic(FeatureDecisionViewReader.class)) {

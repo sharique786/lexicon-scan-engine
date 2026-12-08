@@ -34,6 +34,9 @@ public final class BqColumns {
         public static final String FEATURE_DEFINITION = "feature_definition";
         public static final String FEATURE_PARTITION_VALUE = "feature_partition_value";
         public static final String POLICY_ENGINE_ID = "policy_engine_id";
+        /** LONG: the policy a row's feature is applied under; each policy is its own decision tree. */
+        public static final String POLICY_ID = "policy_id";
+        public static final String POLICY_NAME = "policy_name";
 
         /**
          * Every view column the engine reads (see {@code ViewRowConverter}) — the only ones selected, so the
@@ -42,7 +45,7 @@ public final class BqColumns {
         public static final java.util.List<String> READ_COLUMNS = java.util.List.of(
                 PROCESS_ID, MESSAGE_ID, DATASET_PARTITION, FEATURE_TAGGING_TYPE, FEATURE_TYPE, FEATURE_ID,
                 FEATURE_NAME, SUB_FEATURE_TYPE, FEATURES_TO_APPLY, FEATURES_TO_APPLY_ID, IS_NOISE_REDUCTION,
-                OPERATOR, FEATURE_DEFINITION, FEATURE_PARTITION_VALUE, POLICY_ENGINE_ID);
+                OPERATOR, FEATURE_DEFINITION, FEATURE_PARTITION_VALUE, POLICY_ENGINE_ID, POLICY_ID, POLICY_NAME);
 
         /**
          * NOT a view column: a small INT the job assigns to each distinct {@link #FEATURE_DEFINITION} and carries

@@ -5,6 +5,7 @@ import org.apache.spark.sql.RuntimeConfig;
 import org.apache.spark.sql.SparkSession;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
 
 /**
  * Spring-managed factory for this job's single driver-side {@link SparkSession}
@@ -29,6 +30,9 @@ public class SparkSessionConfig {
      * (runtime-safe) config against the session it returns.
      */
     @Bean
+    // Nothing injects the run's config into the session, so without this Spring could start a SparkContext before
+    // discovering the arguments/config file are invalid. Bad input fails fast, before any Spark resources exist.
+    @DependsOn({"runtimeArgs", "dataprocConfig"})
     public SparkSession sparkSession() {
         SparkSession spark = SparkSession.builder()
                 .appName("spectre-lexicon-tagging-engine")

@@ -159,4 +159,104 @@ class DecisionTreeEvaluatorTest {
             assertThat(result.getFinalLexiconMatchesByFeatureId().get(4L).getFirst().getTermId()).isEqualTo("lex_b::1");
         }
     }
+
+    // ── policy_id scoping ───────────────────────────────────────────────────
+
+    private static FeatureDecisionRow policyRow(long policyId, long featureId, String featureType, long lexiconId,
+                                                boolean isNoiseReduction, String operator) {
+        String lexicon = "lex_" + lexiconId;
+        return new FeatureDecisionRow("proc-1", "msg-1", SOME_DATE, "Lexicon-Tagging", featureType, featureId,
+                "f" + featureId, "lexicon", lexicon, lexiconId, isNoiseReduction, operator,
+                "{\"lexicon\":\"" + lexicon + "\"}", SOME_DATE, "101", policyId, "policy-" + policyId);
+    }
+
+    @Nested
+    @DisplayName("policy_id: each policy is its own decision tree")
+    class PolicyScoping {
+
+        // The example from the requirement (message 1). The xyz row's feature_id is 13 here: with feature_id 10 it
+        // would contradict policy 101's other feature-10 rows (is_noise_reduction Y, operator AND).
+        private List<FeatureDecisionRow> message1Rows() {
+            return List.of(
+                    policyRow(100, 10, "NoiseReduction", 10, true, null),
+                    policyRow(100, 11, "lexicon", 11, false, null),
+                    policyRow(101, 10, "NoiseReduction", 10, true, "AND"),
+                    policyRow(101, 10, "NoiseReduction", 12, true, "AND"),
+                    policyRow(101, 13, "lexicon", 15, false, null));
+        }
+
+        @Test
+        @DisplayName("a NoiseReduction hit in policy 100 skips only policy 100; policy 101 is still evaluated")
+        void noiseHitShortCircuitsOnlyItsOwnPolicy() {
+            List<FeatureGroup> groups = FeatureGroupingService.groupAndOrder(message1Rows());
+            Map<String, List<TermMatchResult>> canned = new HashMap<>();
+            canned.put("lex_10", List.of(oneMatch("lex_10::1", MatchArea.MESSAGE_BODY, 0, 4, "spam")));
+            canned.put("lex_15", List.of(oneMatch("lex_15::1", MatchArea.MESSAGE_BODY, 10, 14, "rate")));
+            canned.put("lex_11", List.of(oneMatch("lex_11::1", MatchArea.MESSAGE_BODY, 20, 24, "fix")));
+            List<String> scanned = new ArrayList<>();
+            DecisionTreeEvaluator.FeatureRowScanner scanner = r -> {
+                scanned.add(r.getFeaturesToApply());
+                return canned.getOrDefault(r.getFeaturesToApply(), List.of());
+            };
+
+            MessageEvaluationResult result = DecisionTreeEvaluator.evaluate("msg-1", groups, scanner);
+
+            // Policy 100: NR group (lex_10) hit -> lex_11 never evaluated. Policy 101: NR AND group (lex_10 hit,
+            // lex_12 not) is no hit -> its lexicon lex_15 is evaluated.
+            assertThat(result.getEvaluatedGroups())
+                    .extracting(g -> g.getGroup().getPolicyId() + ":" + g.getGroup().getFeatureId() + ":" + g.isHit())
+                    .containsExactly("100:10:true", "101:10:false", "101:13:true");
+            assertThat(scanned).doesNotContain("lex_11");
+            // lex_10 is a member under both policies but scanned once.
+            assertThat(scanned).containsExactly("lex_10", "lex_12", "lex_15");
+            assertThat(result.isShortCircuited()).isTrue();
+            assertThat(flattenAll(result)).extracting(TermMatchResult::getTermId).containsExactly("lex_15::1");
+        }
+
+        @Test
+        @DisplayName("the same feature_id under two policies forms two groups (message 2 of the example)")
+        void sameFeatureUnderTwoPoliciesIsTwoGroups() {
+            List<FeatureGroup> groups = FeatureGroupingService.groupAndOrder(List.of(
+                    policyRow(102, 10, "lexicon", 15, false, null),
+                    policyRow(100, 10, "lexicon", 10, false, null)));
+
+            assertThat(groups).extracting(FeatureGroup::getPolicyId).containsExactly(100L, 102L);
+            assertThat(groups).allSatisfy(g -> assertThat(g.getMembers()).hasSize(1));
+            assertThat(groups.getFirst().getPolicyName()).isEqualTo("policy-100");
+        }
+
+        @Test
+        @DisplayName("groups are ordered by policy, then NoiseReduction -> Disclaimer -> Lexicon within each policy")
+        void orderWithinEachPolicy() {
+            List<FeatureGroup> groups = FeatureGroupingService.groupAndOrder(List.of(
+                    policyRow(200, 1, "lexicon", 1, false, null),
+                    policyRow(100, 2, "lexicon", 2, false, null),
+                    policyRow(200, 3, "disclaimer", 3, false, null),
+                    policyRow(100, 4, "NoiseReduction", 4, true, null)));
+
+            assertThat(groups).extracting(g -> g.getPolicyId() + ":" + g.getFeatureId())
+                    .containsExactly("100:4", "100:2", "200:3", "200:1");
+        }
+
+        @Test
+        @DisplayName("a disclaimer suppresses Lexicon matches of its own policy only")
+        void disclaimerSuppressesWithinItsPolicyOnly() {
+            List<FeatureGroup> groups = FeatureGroupingService.groupAndOrder(List.of(
+                    policyRow(100, 1, "disclaimer", 1, false, null),
+                    policyRow(100, 2, "lexicon", 2, false, null),
+                    policyRow(101, 3, "lexicon", 3, false, null)));
+            Map<String, List<TermMatchResult>> canned = new HashMap<>();
+            canned.put("lex_1", List.of(oneMatch("lex_1::1", MatchArea.MESSAGE_BODY, 0, 50, "disclaimer text")));
+            canned.put("lex_2", List.of(oneMatch("lex_2::1", MatchArea.MESSAGE_BODY, 5, 10, "inner")));
+            canned.put("lex_3", List.of(oneMatch("lex_3::1", MatchArea.MESSAGE_BODY, 5, 10, "inner")));
+
+            MessageEvaluationResult result = DecisionTreeEvaluator.evaluate("msg-1", groups,
+                    r -> canned.getOrDefault(r.getFeaturesToApply(), List.of()));
+
+            assertThat(result.getSuppressedLexiconMatchCount()).isEqualTo(1);
+            assertThat(result.getFinalLexiconMatchesByFeatureId()).containsOnlyKeys(3L);
+            assertThat(result.getEvaluatedGroups().get(1).getSurvivingLexiconMatches()).isEmpty();
+            assertThat(result.getEvaluatedGroups().get(2).getSurvivingLexiconMatches()).hasSize(1);
+        }
+    }
 }

@@ -24,6 +24,8 @@ public class GroupEvaluationResult implements Serializable {
     private Map<FeatureDecisionRow, List<TermMatchResult>> memberMatches;
     private Map<FeatureDecisionRow, Boolean> memberHit;
     private boolean isHit;
+    /** Standard Lexicon groups only: matches left after THIS group's policy's disclaimer suppression; else null. */
+    private List<TermMatchResult> survivingLexiconMatches;
 
     /**
      * @param group         the group this result is for
@@ -84,6 +86,19 @@ public class GroupEvaluationResult implements Serializable {
         isHit = hit;
     }
 
+    /**
+     * For a standard Lexicon group: its matches that survive the disclaimer suppression of its OWN policy (empty when
+     * none survive). Null for NoiseReduction/Disclaimer groups, and when the result was not built by
+     * {@code DecisionTreeEvaluator}.
+     */
+    public List<TermMatchResult> getSurvivingLexiconMatches() {
+        return survivingLexiconMatches;
+    }
+
+    public void setSurvivingLexiconMatches(List<TermMatchResult> survivingLexiconMatches) {
+        this.survivingLexiconMatches = survivingLexiconMatches;
+    }
+
     @Override
     public boolean equals(Object obj) {
         if (this == obj) {
@@ -96,12 +111,13 @@ public class GroupEvaluationResult implements Serializable {
         return isHit == other.isHit
                 && Objects.equals(group, other.group)
                 && Objects.equals(memberMatches, other.memberMatches)
-                && Objects.equals(memberHit, other.memberHit);
+                && Objects.equals(memberHit, other.memberHit)
+                && Objects.equals(survivingLexiconMatches, other.survivingLexiconMatches);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(group, memberMatches, memberHit, isHit);
+        return Objects.hash(group, memberMatches, memberHit, isHit, survivingLexiconMatches);
     }
 
     @Override

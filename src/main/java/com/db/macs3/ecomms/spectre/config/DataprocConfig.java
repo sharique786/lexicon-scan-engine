@@ -49,6 +49,11 @@ import java.util.Objects;
  *     csv:
  *       restricted-data-bkt: my-restricted-data-bucket
  *       write-toggle: true
+ *     scan-engine:                          # optional; every key optional (see ScanEngineProperties)
+ *       max-cached-databases-per-partition: 50
+ *       shared-bundle-cache-enabled: true
+ *       created-by: SPECTRE-COMPOSER-SA
+ *       ...
  *     bigquery:
  *       bq-project: db-dev-tugr-mp-spectre
  *       bq-dataset: spectre_audit
@@ -138,6 +143,12 @@ public final class DataprocConfig implements Serializable {
 
     public CsvConfig csv() {
         return spectre.engine().csv();
+    }
+
+    /** Never null: an absent {@code scan-engine:} block yields {@link ScanEngineProperties}' defaults. */
+    public ScanEngineProperties scanEngine() {
+        ScanEngineProperties scanEngine = spectre.engine().scanEngine();
+        return scanEngine != null ? scanEngine : new ScanEngineProperties();
     }
 
     /** Never null: an absent {@code info:} block yields an {@link InfoConfig} whose getters return {@code "N/A"}. */
@@ -249,10 +260,16 @@ public final class DataprocConfig implements Serializable {
         private final BqTableConfig bigquery;
         private final CsvConfig csv;
         private final InfoConfig info;
+        private final ScanEngineProperties scanEngine;
 
         public EngineConfig(String stageName, HyperscanGcsConfig hyperscan, MessagesGcsConfig messages,
                             BqTableConfig bigquery, CsvConfig csv) {
             this(stageName, hyperscan, messages, bigquery, csv, null);
+        }
+
+        public EngineConfig(String stageName, HyperscanGcsConfig hyperscan, MessagesGcsConfig messages,
+                            BqTableConfig bigquery, CsvConfig csv, InfoConfig info) {
+            this(stageName, hyperscan, messages, bigquery, csv, info, null);
         }
 
         @JsonCreator
@@ -261,13 +278,20 @@ public final class DataprocConfig implements Serializable {
                             @JsonProperty("messages") MessagesGcsConfig messages,
                             @JsonProperty("bigquery") BqTableConfig bigquery,
                             @JsonProperty("csv") CsvConfig csv,
-                            @JsonProperty("info") InfoConfig info) {
+                            @JsonProperty("info") InfoConfig info,
+                            @JsonProperty("scan-engine") ScanEngineProperties scanEngine) {
+            this.scanEngine = scanEngine;
             this.stageName = stageName;
             this.hyperscan = hyperscan;
             this.messages = messages;
             this.bigquery = bigquery;
             this.csv = csv;
             this.info = info;
+        }
+
+        /** {@code null} when the {@code scan-engine:} block is absent — see {@link DataprocConfig#scanEngine()}. */
+        public ScanEngineProperties scanEngine() {
+            return scanEngine;
         }
 
         /** {@code null} when the {@code info:} block is absent. */
@@ -301,18 +325,19 @@ public final class DataprocConfig implements Serializable {
             return this == obj || (obj instanceof EngineConfig other
                     && Objects.equals(stageName, other.stageName) && Objects.equals(hyperscan, other.hyperscan)
                     && Objects.equals(messages, other.messages) && Objects.equals(bigquery, other.bigquery)
-                    && Objects.equals(csv, other.csv) && Objects.equals(info, other.info));
+                    && Objects.equals(csv, other.csv) && Objects.equals(info, other.info)
+                    && Objects.equals(scanEngine, other.scanEngine));
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(stageName, hyperscan, messages, bigquery, csv, info);
+            return Objects.hash(stageName, hyperscan, messages, bigquery, csv, info, scanEngine);
         }
 
         @Override
         public String toString() {
             return "EngineConfig[stageName=" + stageName + ", hyperscan=" + hyperscan + ", messages=" + messages
-                    + ", bigquery=" + bigquery + ", csv=" + csv + ", info=" + info + "]";
+                    + ", bigquery=" + bigquery + ", csv=" + csv + ", info=" + info + ", scanEngine=" + scanEngine + "]";
         }
     }
 

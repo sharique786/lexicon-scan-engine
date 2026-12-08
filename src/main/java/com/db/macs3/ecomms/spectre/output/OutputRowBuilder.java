@@ -126,8 +126,23 @@ public final class OutputRowBuilder {
                     termDtls));
         }
 
-        return new LexiconHitSummaryRow(
-                messageId, processId, pipelineExecId, evaluatedLexicons, datasetPartitionValue, createdBy, createdTs);
+        return new LexiconHitSummaryRow(messageId, processId, pipelineExecId, distinctEntries(evaluatedLexicons),
+                datasetPartitionValue, createdBy, createdTs);
+    }
+
+    /**
+     * A lexicon applied under several policies is evaluated once per policy and yields identical entries (same scan
+     * of the same message): keep the first of each identical entry so the summary lists it once.
+     */
+    private static List<LexiconHitSummaryRow.EvaluatedLexicon> distinctEntries(
+            List<LexiconHitSummaryRow.EvaluatedLexicon> entries) {
+        List<LexiconHitSummaryRow.EvaluatedLexicon> distinct = new ArrayList<>(entries.size());
+        for (LexiconHitSummaryRow.EvaluatedLexicon entry : entries) {
+            if (!distinct.contains(entry)) {
+                distinct.add(entry);
+            }
+        }
+        return distinct;
     }
 
     /**
@@ -212,8 +227,14 @@ public final class OutputRowBuilder {
             if (lexicon || groupResult.isHit()) {
                 for (Map.Entry<FeatureDecisionRow, List<TermMatchResult>> member : groupResult.getMemberMatches().entrySet()) {
                     if (!member.getValue().isEmpty()) {
-                        matchesByFeatureId.computeIfAbsent(summaryId(member.getKey(), groupResult), k -> new ArrayList<>())
-                                .addAll(member.getValue());
+                        // Same lexicon under several policies: report each term once.
+                        List<TermMatchResult> target = matchesByFeatureId.computeIfAbsent(
+                                summaryId(member.getKey(), groupResult), k -> new ArrayList<>());
+                        for (TermMatchResult match : member.getValue()) {
+                            if (target.stream().noneMatch(t -> t.getTermId().equals(match.getTermId()))) {
+                                target.add(match);
+                            }
+                        }
                     }
                 }
             }
@@ -348,7 +369,7 @@ public final class OutputRowBuilder {
                     group.getFeatureType(),
                     group.isNoiseReduction(),
                     groupResult.isHit() && (!isStandardLexicon(group)
-                            || survives(evaluation, group, flattenMatches(groupResult))),
+                            || survives(evaluation, groupResult, flattenMatches(groupResult))),
                     buildSubFeatures(evaluation, groupResult)));
         }
 
@@ -373,7 +394,7 @@ public final class OutputRowBuilder {
             String subType = member.getSubFeatureType() == null || member.getSubFeatureType().isBlank()
                     ? BqColumns.FeatureType.LEXICON : member.getSubFeatureType();
             boolean memberHit = entry.getValue() && (!isStandardLexicon(group)
-                    || survives(evaluation, group, groupResult.getMemberMatches().get(member)));
+                    || survives(evaluation, groupResult, groupResult.getMemberMatches().get(member)));
             subFeatures.add(new FeatureHitSummaryRow.SubFeature(subType, member.getFeaturesToApply(), memberHit));
         }
         return subFeatures;
@@ -389,8 +410,12 @@ public final class OutputRowBuilder {
     }
 
     /** True iff at least one of these matches' terms still has a match after disclaimer suppression. */
-    private static boolean survives(MessageEvaluationResult evaluation, FeatureGroup group, List<TermMatchResult> matches) {
-        List<TermMatchResult> kept = evaluation.getFinalLexiconMatchesByFeatureId().get(group.getFeatureId());
+    private static boolean survives(MessageEvaluationResult evaluation, GroupEvaluationResult groupResult,
+                                    List<TermMatchResult> matches) {
+        // The group's own survivors (its policy's suppression); the per-feature map only for results built elsewhere.
+        List<TermMatchResult> kept = groupResult.getSurvivingLexiconMatches() != null
+                ? groupResult.getSurvivingLexiconMatches()
+                : evaluation.getFinalLexiconMatchesByFeatureId().get(groupResult.getGroup().getFeatureId());
         if (kept == null || matches == null) {
             return false;
         }

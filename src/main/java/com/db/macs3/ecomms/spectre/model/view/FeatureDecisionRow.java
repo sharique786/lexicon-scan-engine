@@ -41,6 +41,8 @@ public class FeatureDecisionRow implements Serializable {
     private String featureDefinitionJson;
     private LocalDate featurePartitionValue;
     private String policyEngineId;
+    private Long policyId;
+    private String policyName;
 
     /**
      * @param processId             the process run this row belongs to
@@ -91,6 +93,24 @@ public class FeatureDecisionRow implements Serializable {
                               Long featuresToApplyId,
                               boolean isNoiseReduction, String operator, String featureDefinitionJson,
                               LocalDate featurePartitionValue, String policyEngineId) {
+        this(processId, messageId, datasetPartition, featureTaggingType, featureType, featureId, featureName,
+                subFeatureType, featuresToApply, featuresToApplyId, isNoiseReduction, operator, featureDefinitionJson,
+                featurePartitionValue, policyEngineId, null, null);
+    }
+
+    /**
+     * As above, plus the view's {@code policy_id} (LONG) and {@code policy_name}. Each policy is evaluated as its
+     * own decision tree (see {@code DecisionTreeEvaluator}); the same feature can appear under several policies.
+     */
+    public FeatureDecisionRow(String processId, String messageId, LocalDate datasetPartition,
+                              String featureTaggingType, String featureType, Long featureId,
+                              String featureName, String subFeatureType, String featuresToApply,
+                              Long featuresToApplyId,
+                              boolean isNoiseReduction, String operator, String featureDefinitionJson,
+                              LocalDate featurePartitionValue, String policyEngineId,
+                              Long policyId, String policyName) {
+        this.policyId = policyId;
+        this.policyName = policyName;
         this.featuresToApplyId = featuresToApplyId;
         this.processId = processId;
         this.messageId = messageId;
@@ -228,6 +248,22 @@ public class FeatureDecisionRow implements Serializable {
         this.policyEngineId = policyEngineId;
     }
 
+    public Long getPolicyId() {
+        return policyId;
+    }
+
+    public void setPolicyId(Long policyId) {
+        this.policyId = policyId;
+    }
+
+    public String getPolicyName() {
+        return policyName;
+    }
+
+    public void setPolicyName(String policyName) {
+        this.policyName = policyName;
+    }
+
     @Override
     public boolean equals(Object obj) {
         if (this == obj) {
@@ -246,14 +282,15 @@ public class FeatureDecisionRow implements Serializable {
                         featuresToApply, other.featuresToApply, featuresToApplyId, other.featuresToApplyId, operator, other.operator,
                         featureDefinitionJson, other.featureDefinitionJson,
                         featurePartitionValue, other.featurePartitionValue,
-                        policyEngineId, other.policyEngineId);
+                        policyEngineId, other.policyEngineId, policyId, other.policyId,
+                        policyName, other.policyName);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(processId, messageId, datasetPartition, featureTaggingType, featureType,
                 featureId, featureName, subFeatureType, featuresToApply, featuresToApplyId, isNoiseReduction, operator,
-                featureDefinitionJson, featurePartitionValue, policyEngineId);
+                featureDefinitionJson, featurePartitionValue, policyEngineId, policyId, policyName);
     }
 
     @Override
@@ -264,6 +301,7 @@ public class FeatureDecisionRow implements Serializable {
                 + ", subFeatureType=" + subFeatureType + ", featuresToApply=" + featuresToApply + ", featuresToApplyId=" + featuresToApplyId
                 + ", isNoiseReduction=" + isNoiseReduction + ", operator=" + operator
                 + ", featureDefinitionJson=" + featureDefinitionJson
-                + ", featurePartitionValue=" + featurePartitionValue + ", policyEngineId=" + policyEngineId + "]";
+                + ", featurePartitionValue=" + featurePartitionValue + ", policyEngineId=" + policyEngineId
+                + ", policyId=" + policyId + ", policyName=" + policyName + "]";
     }
 }

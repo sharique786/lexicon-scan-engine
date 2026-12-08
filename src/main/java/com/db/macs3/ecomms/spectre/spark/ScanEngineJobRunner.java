@@ -31,10 +31,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -54,9 +52,9 @@ import java.util.stream.Collectors;
  *
  * <h2>Pipeline, in order ({@link #runPipeline})</h2>
  * <ol>
- *   <li>Parse {@link RuntimeArgs} from the 7 {@code --key=value} Dataproc arguments, then read the
- *       {@link DataprocConfig} YAML that {@code --config_file_path} points to (BigQuery identifiers and
- *       the Hyperscan/message GCS locations)</li>
+ *   <li>(Before {@link #run}, as Spring beans — see {@code ScanEngineConfiguration}) {@link RuntimeArgs} from the
+ *       7 {@code --key=value} Dataproc arguments and the {@link DataprocConfig} YAML that {@code --config_file_path}
+ *       points to</li>
  *   <li>Write the {@code IN_PROGRESS} {@code pipeline_stage_audit} row</li>
  *   <li>Read the BigQuery view in one filtered query covering every {@code dataset_details} entry
  *       ({@link FeatureDecisionViewReader}) and compute its distinct {@code message_id} count. <b>If
@@ -98,53 +96,36 @@ public class ScanEngineJobRunner {
     private final ScanEngineProperties properties;
     private final SparkSession sparkSession;
     private final JavaSparkContext javaSparkContext;
+    private final RuntimeArgs runtimeArgs;
+    private final DataprocConfig dataprocConfig;
+    private final BqTableConfig tableConfig;
 
     /**
-     * {@code sparkSession}/{@code javaSparkContext} are injected rather than
-     * built here — see {@link SparkSessionConfig}, which owns both beans
-     * (including the job-specific Spark runtime config this class used to
-     * apply itself) so this class only orchestrates the pipeline against an
-     * already-configured session.
+     * Every dependency is a ready Spring bean: {@code sparkSession}/{@code javaSparkContext} from
+     * {@link SparkSessionConfig}; {@code runtimeArgs}, {@code dataprocConfig}, {@code tableConfig} and
+     * {@code properties} ({@code spectre.engine.scan-engine}) from
+     * {@link com.db.macs3.ecomms.spectre.config.ScanEngineConfiguration}, parsed at context startup.
      */
     public ScanEngineJobRunner(GcsClient gcsClient, ScanEngineProperties properties,
-                               SparkSession sparkSession, JavaSparkContext javaSparkContext) {
+                               SparkSession sparkSession, JavaSparkContext javaSparkContext,
+                               RuntimeArgs runtimeArgs, DataprocConfig dataprocConfig, BqTableConfig tableConfig) {
         this.gcsClient = gcsClient;
         this.properties = properties;
         this.sparkSession = sparkSession;
         this.javaSparkContext = javaSparkContext;
+        this.runtimeArgs = runtimeArgs;
+        this.dataprocConfig = dataprocConfig;
+        this.tableConfig = tableConfig;
     }
 
     /**
-     * @param args the 7 {@code --key=value} Dataproc arguments Composer supplies — see
-     *             {@link RuntimeArgs}. {@code --config_file_path} is a GCS path to a
-     *             {@link DataprocConfig} YAML file, read here to obtain the {@link BqTableConfig}
-     *             plus the Hyperscan/message GCS locations.
+     * Runs the job with the injected {@link RuntimeArgs}/{@link DataprocConfig} (see
+     * {@code ScanEngineConfiguration}). Any failure after the {@code IN_PROGRESS} audit row — including a view that
+     * lacks a required column ({@link FeatureDecisionViewReader}) — writes a {@code FAILED} row and is rethrown.
      */
-    public void run(String[] args) throws IOException {
-        log.info("Stage [parse arguments/config]: starting");
-        log.info("scan-engine properties in effect: {}", properties);
+    public void run() {
         // Same jar as the executors: refuse to start (before any read) on the crashing Vectorscan build.
         com.db.macs3.ecomms.spectre.hyperscan.VectorscanNativeCheck.verifyOnce();
-        Instant stageStart = Instant.now();
-        RuntimeArgs runtimeArgs;
-        DataprocConfig dataprocConfig;
-        try {
-            // Nothing can be written to pipeline_stage_audit yet (that needs tableConfig, which
-            // comes from the config file read here), so a failure is logged with stage context and rethrown.
-            runtimeArgs = RuntimeArgs.parseCliArgs(args);
-            dataprocConfig = DataprocConfig.parseYaml(
-                    new ByteArrayInputStream(gcsClient.readTextFile(runtimeArgs.configFilePath())
-                            .getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            log.error("Stage [parse arguments/config]: failed after {}ms: {}",
-                    Duration.between(stageStart, Instant.now()).toMillis(), e.getMessage(), e);
-            throw e;
-        }
-        log.info("Stage [parse arguments/config]: completed in {}ms",
-                Duration.between(stageStart, Instant.now()).toMillis());
-        log.info("Parsed input runtime arguments: {}", runtimeArgs);
-        log.info("Loaded Dataproc config from {}: {}", runtimeArgs.configFilePath(), dataprocConfig);
-        BqTableConfig tableConfig = dataprocConfig.bigquery();
 
         Instant jobStart = Instant.now();
         log.info("Job starting: processId={}, pipelineExecId={}, policyEngineId={}",
@@ -161,7 +142,7 @@ public class ScanEngineJobRunner {
             log.info("Job completed successfully in {}ms", Duration.between(jobStart, jobEnd).toMillis());
             writeStageAudit(auditContext, new StageAuditOutcome(jobEnd, BqColumns.JobStatus.SUCCESS, null, null,
                     stats.inputRecordCount, stats.outputRecordCount));
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             Instant jobEnd = Instant.now();
             log.error("Job failed after {}ms: {}", Duration.between(jobStart, jobEnd).toMillis(), e.getMessage(), e);
             writeStageAudit(auditContext, new StageAuditOutcome(jobEnd, BqColumns.JobStatus.FAILED, 0, e.toString(),
