@@ -210,7 +210,7 @@ final class ResolvedPatternAreaEvaluator {
      */
     private static List<LeafOccurrence> occurrencesFor(ResolvedPatternTree element, AreaText area) {
         if (element instanceof ResolvedPatternTree.Leaf leaf) {
-            return findOccurrences(leaf.getPattern(), area);
+            return findOccurrences(leaf.getWordBoundedPattern(), area);
         }
         List<MatchSpan> nestedSpans = findMatchingSpans(element, area);
         List<LeafOccurrence> occurrences = new ArrayList<>(nestedSpans.size());

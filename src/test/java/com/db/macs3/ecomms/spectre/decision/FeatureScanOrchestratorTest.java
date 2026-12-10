@@ -1811,4 +1811,91 @@ class FeatureScanOrchestratorTest {
         assertThat(msgText.substring(span.getStartCharIndex(), span.getEndCharIndex()))
                 .isEqualTo("ver</p><p>whatsapp");
     }
+
+    // ── v3.42: proximity leaves match whole words only (the three reported CHAT messages) ──────────
+
+    private static final String DE_LEAF_1 = "(?:ihr|ihm|mir|sie|ihnen|denen|dir|antworten|antworte|geantwortet|achte auf|"
+            + "chatten|chatte|gechattet|Unterhaltung|unterhalten|unterhalt|unterhalte|Gespräch|Gespraech|checken|"
+            + "checke|check|checkst|gecheckt|kontrollier\\\\S*|sehen|sieh|siehst|gesehen|diskutieren|diskutier|"
+            + "diskutiere|diskutierst|diskutiert|nicht hier|nich hier|Gruppe|Gruppenchat|Chatgruppe|informieren|"
+            + "informier|informierst|informiert|schauen|schau|schaust|geschaut|gucken|gucke|guck|guckst|geguckt|"
+            + "ansehen|sieh an|angesehen|Nachricht|Nachrichten|leit|leite|weiterleiteten|weiterleitest|"
+            + "weitergeleitet|mitteilen|mitteilst|teil|teilst|mitgeteilt|erhalten|erhältst|erhaeltst|bekommen|"
+            + "bekommst|Antwort|zurückkommen|zurueckkommen|zurückgekommen|zurueckgekommen|senden|sende|sendest|"
+            + "gesendet|schicken|schicke|schick|schickst|geschickt|zuschicken|zugeschickt|rede|redest|geredet|"
+            + "sprechen|sprich|sprichst|gesprochen|besprechen|besprich|besprichst|besprochen|quatschen|quatsch|"
+            + "quatsche|quatscht|quatschst|gequatscht|bequatschen|bequatsch|bequatsche|bequatschst|bequatscht|"
+            + "\\\\S*reden|schreiben|schreib|schreibe|schreibst|geschrieben|anschreiben|anschreibst|angeschrieben|"
+            + "Handel|handeln|gehandelt|updaten|Neuigkeit|Neuigkeiten|über|ueber|per)";
+    private static final String DE_LEAF_2 = "(?:WHATSAPP|whatsapp'|wasap|watsap|whatsap|WA|WHATS APP|whatsa\\\\S*|"
+            + "wotsa\\\\S*|wsap|wsapp|whatapp|wapp|wsap|wsapp|whatapp|wapp|whatap|watsapp|w app|ws app|watapp|"
+            + "Whasapp|whatsup)";
+
+    /** The reported German term {@code ::2}: leaf1 NEAR{2} leaf2, native COMBINATION id 2 over QUIET leaves 5/6. */
+    private static List<TermMatchResult> scanGermanNearTerm(String feature, String msgText) {
+        String termJson = """
+            {"termId": "%s::2", "compilationStatus": "PASS", "regexPattern": ["%s", "%s"],
+             "requiresExclusionCheck": false, "resolvedPatterns": "(%s NEAR{2} %s)",
+             "hyperscanExpressionId": 2, "patternMapping": "(5&6)"}
+            """.formatted(feature, DE_LEAF_1, DE_LEAF_2, DE_LEAF_1, DE_LEAF_2);
+        EnumSet<ExpressionFlag> leafFlags = EnumSet.of(ExpressionFlag.QUIET, ExpressionFlag.CASELESS, ExpressionFlag.UTF8);
+        byte[] dbBytes = compileAndSerialize(
+                new Expression("(5&6)", EnumSet.of(ExpressionFlag.COMBINATION), 2),
+                new Expression(DE_LEAF_1.replace("\\\\", "\\"), leafFlags, 5),
+                new Expression(DE_LEAF_2.replace("\\\\", "\\"), leafFlags, 6));
+        HyperscanBundleLoader loader = bundleLoader(feature, "gs://bucket/" + feature + ".zip", dbBytes,
+                wrapResults(termJson));
+        try (FeatureScanOrchestrator orchestrator = new FeatureScanOrchestrator(loader, null)) {
+            ScanMessage message = new ScanMessage("msg-102",
+                    new MessageSource("chat", "src", "sys", "conv-1"),
+                    new MessageContent(null, msgText, null),
+                    List.of(), new MessageProcessing(LocalDate.of(2026, 8, 16), "10"), "ds1", true);
+            return orchestrator.scannerFor(message).scan(row("1", feature, defJson(feature, "Message Body")));
+        }
+    }
+
+    /** The reported CHAT HTML with its message_text cell replaced by {@code messageText}. */
+    private static String reportedChatMessage(String messageText) {
+        return REPORTED_CHAT_MSG_TEXT.replaceFirst("(<td class='message_text'>).*?(</td>)",
+                "$1" + java.util.regex.Matcher.quoteReplacement(messageText) + "$2");
+    }
+
+    @Test
+    @DisplayName("Reported case 1: 'WA' inside 'was' is not a word -> no hit")
+    void reportedCase1_waInsideWas_noHit() {
+        String msgText = reportedChatMessage("Yday was day-off. This has been prepared solely for informational "
+                + "purposes. It is not an offer, recommendation or solicitation to buy or sell, nor is it an "
+                + "official confirmation of terms. ");
+        assertThat(scanBody("lex_pt-4", "chat", msgText)).isEmpty();
+        assertThat(scanGermanNearTerm("lex_de-4", msgText)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Reported case 2: 'WA' inside 'warst' is not a word -> no NEAR{2} hit with 'mir'")
+    void reportedCase2_waInsideWarst_noHit() {
+        String msgText = reportedChatMessage("du warst eben bei mir? [emoticon: Smile]🙂");
+        assertThat(scanGermanNearTerm("lex_de-5", msgText)).isEmpty();
+        assertThat(scanBody("lex_pt-5", "chat", msgText)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Reported case 3: 'ver' inside 'leverage' and 'WA' inside 'wants' are not words -> no hit")
+    void reportedCase3_verInsideLeverage_noHit() {
+        String msgText = reportedChatMessage("sounds like Ritu wants to show SpinCo getting spun with 2.25x leverage "
+                + "now given we got feedback from the Company, any chance you would be able to run the SpinCo "
+                + "equity stake using the new 2.25x leverage\nalso Ritu wants to add a liquidity coverage analysis "
+                + "for the SpinCo, would you happen to have a 2028 OCF + capex number for NBCU?");
+        assertThat(scanBody("lex_pt-6", "chat", msgText)).isEmpty();
+        assertThat(scanGermanNearTerm("lex_de-6", msgText)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("The German NEAR{2} term still hits whole words in a CHAT message")
+    void germanNearTerm_wholeWords_hit() {
+        List<TermMatchResult> results =
+                scanGermanNearTerm("lex_de-7", reportedChatMessage("sag mir das bitte WhatsApp"));
+        assertThat(results).hasSize(1);
+        assertThat(results.getFirst().getMatches().getFirst().getSpan().getMatchedText())
+                .isEqualTo("mir das bitte WhatsApp");
+    }
 }

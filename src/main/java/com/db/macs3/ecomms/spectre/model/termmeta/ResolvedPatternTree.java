@@ -1,5 +1,7 @@
 package com.db.macs3.ecomms.spectre.model.termmeta;
 
+import com.db.macs3.ecomms.spectre.util.WordBoundaries;
+
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -74,18 +76,54 @@ public sealed interface ResolvedPatternTree {
      */
     non-sealed class Leaf implements ResolvedPatternTree {
 
+        /**
+         * A Latin-family letter (Latin, Greek, Cyrillic, Armenian, Georgian), combining accent, digit or {@code _}:
+         * two of these side by side are inside ONE word — the platform rule, see {@link WordBoundaries}. Every
+         * other script ends a word: CJK/Kana/Hangul/Thai (no spaces), Hebrew/Arabic (attached prefixes) and Indic
+         * (attached suffixes), so such a leaf may start/end next to anything, and an English leaf glued to
+         * them ("用WhatsApp聊", "stockが") still counts as a whole word.
+         */
+        static final String WORD_CHAR = WordBoundaries.WORD_CHAR;
+
+        /** Holds at a position NOT between two {@link #WORD_CHAR}s, i.e. at a word edge (or a CJK edge). */
+        static final String WORD_EDGE = "(?:(?<!" + WORD_CHAR + ")|(?!" + WORD_CHAR + "))";
+
         private Pattern pattern;
+        private Pattern wordBoundedPattern;
 
         public Leaf(Pattern pattern) {
-            this.pattern = pattern;
+            setPattern(pattern);
         }
 
         public Pattern getPattern() {
             return pattern;
         }
 
+        /**
+         * {@link #getPattern()} restricted to occurrences that start AND end at a word edge — what the
+         * proximity evaluator matches with (v3.42). The Compile Service emits decomposed leaves without
+         * anchors (e.g. {@code (?:...|WA|zap)}), so a plain {@code find()} matched {@code WA} inside
+         * {@code was}/{@code warst}/{@code wants} and {@code ver} inside {@code leverage}. Lexicon terms are
+         * words: a wildcard ({@code whatsa\S*}, {@code \S*reden}) still spans the rest of its word, and the
+         * regex engine still backtracks into other alternatives when one ends mid-word. Built eagerly so a
+         * leaf shared across tasks (SharedBundleCache) needs no lazy, racy initialisation.
+         */
+        public Pattern getWordBoundedPattern() {
+            return wordBoundedPattern;
+        }
+
+        /**
+         * Every {@code \b} in the Compile Service's leaf is evaluated under the platform word rule
+         * ({@link WordBoundaries#forJava}): Java's own {@code \b} under {@code UNICODE_CHARACTER_CLASS} treats
+         * {@code 用}/{@code が} as letters and would reject "用WhatsApp聊".
+         */
         public void setPattern(Pattern pattern) {
+            if (pattern != null && pattern.pattern().contains("\\b")) {
+                pattern = Pattern.compile(WordBoundaries.forJava(pattern.pattern()), pattern.flags());
+            }
             this.pattern = pattern;
+            this.wordBoundedPattern = pattern == null ? null
+                    : Pattern.compile(WORD_EDGE + "(?:" + pattern.pattern() + ")" + WORD_EDGE, pattern.flags());
         }
 
         @Override

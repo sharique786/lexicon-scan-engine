@@ -206,6 +206,120 @@ class ResolvedPatternAreaEvaluatorTest {
     }
 
     @Nested
+    @DisplayName("Whole-word leaves (v3.42): an unanchored leaf never matches inside a longer word")
+    class WholeWordLeaves {
+
+        private static final String WA_LEAF = "(?:WHATSAPP|wasap|whatsa\\S*|WA|zap)";
+
+        @Test
+        @DisplayName("WA inside 'was'/'warst'/'wants' and ver inside 'leverage' are not occurrences")
+        void substringInsideWordDoesNotMatch() {
+            assertThat(evaluate(twoLeafChain("(?:ver|eu)", ResolvedPatternTree.OPERATOR_FOLLOWEDBY, 3, WA_LEAF),
+                    "2.25x leverage\nalso Ritu wants to add")).isEmpty();
+            assertThat(evaluate(twoLeafChain("(?:mir|dir)", ResolvedPatternTree.OPERATOR_NEAR, 2, WA_LEAF),
+                    "du warst eben bei mir? [emoticon: Smile]🙂")).isEmpty();
+            assertThat(evaluate(singleLeafChain(WA_LEAF), "Yday was day-off.")).isEmpty();
+        }
+
+        @Test
+        @DisplayName("whole words still match, case-insensitively, next to punctuation")
+        void wholeWordsMatch() {
+            List<MatchSpan> spans = evaluate(
+                    twoLeafChain("(?:mir|dir)", ResolvedPatternTree.OPERATOR_NEAR, 2, WA_LEAF), "schick mir, per WA!");
+            assertThat(spans).hasSize(1);
+            assertThat(spans.getFirst().getMatchedText()).isEqualTo("mir, per WA");
+        }
+
+        @Test
+        @DisplayName("a wildcard leaf spans its whole word; a later alternative is tried when an earlier one ends mid-word")
+        void wildcardsAndAlternativeBacktracking() {
+            assertThat(evaluate(singleLeafChain(WA_LEAF), "per whatsapp bitte").getFirst().getMatchedText())
+                    .isEqualTo("whatsapp");
+            assertThat(evaluate(singleLeafChain("\\S*reden"), "wir zureden das").getFirst().getMatchedText())
+                    .isEqualTo("zureden");
+            assertThat(evaluate(singleLeafChain("\\S*reden"), "wir zuredenx das")).isEmpty();
+            // "wa" is listed before "wasap": find() must still reach "wasap" rather than reject the position
+            assertThat(evaluate(singleLeafChain("(?:wa|wasap)"), "per wasap").getFirst().getMatchedText())
+                    .isEqualTo("wasap");
+        }
+
+        @Test
+        @DisplayName("CJK leaves need no word edge: each CJK character is its own word")
+        void cjkLeavesUnaffected() {
+            assertThat(evaluate(twoLeafChain("股票", ResolvedPatternTree.OPERATOR_FOLLOWEDBY, 0, "操纵"), "买股票操纵市场"))
+                    .hasSize(1);
+            assertThat(evaluate(singleLeafChain("股票"), "abc股票def")).hasSize(1);
+        }
+    }
+
+    @Nested
+    @DisplayName("Mixed-script leaves (v3.44): words are Latin-family runs; every other script ends a word")
+    class MixedScriptLeaves {
+
+        /** The Compile Service's explicit separator class for non-ASCII Latin-family edges. */
+        private static final String NW = "[\\x00-\\x2F\\x3A-\\x40\\x5B-\\x5E\\x60\\x7B-\\x7F"
+                + "\\x{80}-\\x{A9}\\x{AB}-\\x{B4}\\x{B6}-\\x{B9}\\x{BB}-\\x{BF}\\x{D7}\\x{F7}"
+                + "\\x{590}-\\x{109F}\\x{1100}-\\x{11FF}\\x{2000}-\\x{2BFF}\\x{2E00}-\\x{A4CF}\\x{AC00}-\\x{D7FF}"
+                + "\\x{F900}-\\x{FAFF}\\x{FE30}-\\x{FE4F}\\x{FF00}-\\x{FFEF}\\x{1F000}-\\x{1FAFF}\\x{20000}-\\x{3134F}]";
+
+        @Test
+        @DisplayName("an English word glued to CJK/Kana/Hangul text is a whole word; inside a longer word it is not")
+        void asciiWordNextToCjk() {
+            ResolvedPatternTree.Chain whatsapp = singleLeafChain("(?:\\bWhatsApp\\b|微信)");
+            assertThat(evaluate(whatsapp, "用WhatsApp聊")).hasSize(1);
+            assertThat(evaluate(whatsapp, "WhatsApps")).isEmpty();
+            assertThat(evaluate(singleLeafChain("(?:株価|\\bstock\\b)"), "stockが上昇")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("(?:주식|\\bstock\\b)"), "stock을 샀다")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("\\bA股"), "买A股票")).hasSize(1);
+        }
+
+        @Test
+        @DisplayName("an ASCII word inside an accented word is not a whole word")
+        void asciiWordInsideAccentedWord() {
+            assertThat(evaluate(singleLeafChain("\\bber\\b"), "das ist drüber")).isEmpty();
+            assertThat(evaluate(singleLeafChain("\\bber\\b"), "中ber文")).hasSize(1);
+        }
+
+        @Test
+        @DisplayName("Thai, Arabic, Hebrew and Hindi leaves still match inside their own words (no spaces / attached affixes)")
+        void nonLatinLeavesKeepSubstringMatching() {
+            assertThat(evaluate(singleLeafChain("(?:ราคา|\\bprice\\b)"), "ราคาหุ้น")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("(?:سوق|\\bmarket\\b)"), "في السوق")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("שוק"), "מניפולציה בשוק")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("(?:बाज़ार|\\bmarket\\b)"), "बाज़ार में")).hasSize(1);
+            assertThat(evaluate(singleLeafChain("(?:سوق|\\bmarket\\b)"), "supermarket")).isEmpty();
+        }
+
+        @Test
+        @DisplayName("accented edges (Compile Service explicit form) next to CJK, NBSP and guillemets")
+        void accentedEdges() {
+            ResolvedPatternTree.Chain cafe = singleLeafChain("(?:\\bcafé(?:" + NW + "|\\z)|咖啡)");
+            assertThat(evaluate(cafe, "喝café了")).hasSize(1);
+            assertThat(evaluate(cafe, "un café noir")).hasSize(1);
+            assertThat(evaluate(cafe, "cafés")).isEmpty();
+            ResolvedPatternTree.Chain ueber = singleLeafChain("(?:(?:^|" + NW + ")über\\b|价格)");
+            assertThat(evaluate(ueber, "«über»")).hasSize(1);
+            assertThat(evaluate(ueber, "说über了")).hasSize(1);
+            assertThat(evaluate(ueber, "drüber")).isEmpty();
+        }
+
+        @Test
+        @DisplayName("proximity across scripts with no spaces: each CJK character is a word")
+        void proximityAcrossScripts() {
+            ResolvedPatternTree.Chain priceManip = twoLeafChain("(?:价格|\\bprice\\b)", ResolvedPatternTree.OPERATOR_NEAR,
+                    2, "(?:操纵|\\bmanipulation\\b)");
+            assertThat(evaluate(priceManip, "价格操纵")).hasSize(1);
+            assertThat(evaluate(priceManip, "这个price被manipulation了")).hasSize(1);
+            assertThat(evaluate(priceManip, "priceless manipulation")).isEmpty();
+            ResolvedPatternTree.Chain gespraech = twoLeafChain("\\bGespräch\\b", ResolvedPatternTree.OPERATOR_NEAR, 2,
+                    "\\bWA\\b");
+            assertThat(evaluate(gespraech, "Gespräch用WA")).hasSize(1);
+            assertThat(evaluate(gespraech, "das Gespräch auf WA")).hasSize(1);
+            assertThat(evaluate(gespraech, "das Gespräch auf WAs")).isEmpty();
+        }
+    }
+
+    @Nested
     @DisplayName("Mixed CJK + Latin text in the same area")
     class MixedScript {
 

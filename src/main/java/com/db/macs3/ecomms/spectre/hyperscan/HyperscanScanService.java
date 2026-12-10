@@ -136,9 +136,15 @@ public final class HyperscanScanService {
             return List.of();
         }
 
-        // Group raw matches by expression id, preserving first-seen order for determinism.
+        // Group raw matches by expression id, preserving first-seen order for determinism. A hit that met an
+        // ASCII-only \b only because its neighbour is a non-ASCII letter ("ber" inside "über") is dropped here —
+        // see UnicodeWordBoundaryVerifier.
         Map<Integer, List<Match>> byExpressionId = new LinkedHashMap<>();
         for (Match rawMatch : rawMatches) {
+            if (!UnicodeWordBoundaryVerifier.confirms(rawMatch.getMatchedExpression(), strippedText,
+                    (int) rawMatch.getStartPosition(), (int) rawMatch.getEndPosition() + 1)) {
+                continue;
+            }
             int expressionId = rawMatch.getMatchedExpression().getId();
             byExpressionId.computeIfAbsent(expressionId, unusedId -> new ArrayList<>()).add(rawMatch);
         }
